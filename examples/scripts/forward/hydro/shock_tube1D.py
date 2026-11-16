@@ -1,20 +1,23 @@
 """1D Sod shock-tube — paper figure (``shock_tube1D_test.svg``).
 
-Runs the Sod shock tube at 200 cells with three solver configurations,
+Runs the Sod shock tube at 200 cells to t = 0.2 with the two schemes of the
+paper in their standard configurations,
 
-    FV (VL2, HLLC)       the finite-volume VL2 scheme (AthenaPK's van Leer
-                         predictor-corrector with PLM and van Leer slopes),
-                         HLLC Riemann solver, C_cfl = 0.5 as AthenaPK's Sod
-    FV (VL2, HLLE)       the same with the HLLE Riemann solver
-    FD (WENO-Z)          the finite-difference scheme with WENO-Z weights at
-                         C_cfl = 0.75 (Sod needs no positivity-preserving WENO)
+    R5-FD     the fifth-order finite-difference scheme with a Riemann solver
+              (preset ``FD_RIEMANN_IDEAL_GAS``: HLLC flux with bounded outer
+              speeds, SSPRK(5,4)) at C_cfl = 1.0
+    VL2-FV    the finite-volume scheme of AthenaPK (preset ``ATHENAPK_VL2``
+              with the HLLC Riemann solver: van Leer predictor-corrector,
+              PLM with van Leer slopes) at C_cfl = 0.5 as AthenaPK's Sod
 
 overlays each on the analytic Riemann solution and writes
 ``figures/shock_tube1D_test.svg`` (density / velocity / pressure with a zoomed
 inset around the contact discontinuity). The exact density decreases
 monotonically from left to right, so every rise of the numerical density
-between neighbouring cells is a spurious oscillation; for every configuration
-the script prints the largest such rise and their sum.
+between neighbouring cells is a spurious oscillation; for every scheme the
+script prints the largest such rise and their sum, the mean absolute density
+error against the exact solution, the number of cells across the contact
+discontinuity, the number of steps and the wall time.
 
 The same problem runs as a fast correctness check in
 ``pytests/hydrodynamics/test_shock_tube_1d.py``; this script is the figure generator.
@@ -29,7 +32,7 @@ autocvd(num_gpus=1)
 # =======================
 
 # general
-from pathlib import Path
+import time
 
 # numerics
 import numpy as np
@@ -39,25 +42,24 @@ import matplotlib.pyplot as plt
 
 # astronomix constants
 from astronomix import (
+    FINITE_DIFFERENCE,
     FINITE_VOLUME,
-    HLL,
     HLLC,
-    VL2,
+)
+from astronomix.option_classes.presets import (
+    ATHENAPK_VL2,
+    FD_RIEMANN_IDEAL_GAS,
 )
 from astronomix.plotting_helpers.paper_style import (
-    FD_COLOR,
-    FV_COLOR,
-    FV_HLLE_COLOR,
     REFERENCE_COLOR,
     TEXT_WIDTH,
 )
 
 # astronomix containers
 from astronomix import (
-    FDSolverConfig,
-    FVSolverConfig,
     SimulationConfig,
     SimulationParams,
+    SnapshotSettings,
 )
 
 # astronomix functions
@@ -69,6 +71,7 @@ from astronomix import (
 from astronomix.plotting_helpers.inset_box import add_inset_box
 from astronomix.plotting_helpers.paper_style import (
     figure_legend,
+    layout_path,
     use_paper_style,
 )
 from astronomix.test_setups.hydrodynamics.shock_tube1D import (
@@ -77,51 +80,59 @@ from astronomix.test_setups.hydrodynamics.shock_tube1D import (
 )
 
 
-# figures are written to the local figures/ directory
-FIG_DIR = Path(__file__).resolve().parent / "figures"
-FIG_DIR.mkdir(exist_ok=True)
+# shared figure helpers
+from _common import (
+    FIG_DIR,
+    R5FD_COLOR,
+    R5FD_LABEL,
+    VL2FV_COLOR,
+    VL2FV_LABEL,
+)
 
 NUM_CELLS = 200
 
-# The line colors of the configurations, those of all figures of the paper.
+# The line colors of the two schemes, those of all figures of the paper.
 COLORS = {
-    "FV (VL2, HLLC)": FV_COLOR,
-    "FV (VL2, HLLE)": FV_HLLE_COLOR,
-    "FD (WENO-Z)": FD_COLOR,
+    VL2FV_LABEL: VL2FV_COLOR,
+    R5FD_LABEL: R5FD_COLOR,
 }
 
-# The configurations shown, as (legend label, configuration, CFL number): the
-# two Riemann solvers of the finite-volume VL2 scheme and the
-# finite-difference scheme. VL2 always reconstructs with the van Leer slope,
-# so the solvers are the finite-volume variants worth comparing.
+# The time loop returns the step count with the final state.
+RESULT_OPTIONS = dict(
+    return_snapshots=True,
+    snapshot_settings=SnapshotSettings(return_final_state=True),
+)
+
+# The two schemes in their standard configurations, as (legend label,
+# configuration, CFL number).
 RUNS = [
     (
-        "FV (VL2, HLLC)",
+        VL2FV_LABEL,
         SimulationConfig(
             solver_mode=FINITE_VOLUME,
-            solver_config=FVSolverConfig(time_integrator=VL2, riemann_solver=HLLC),
+            solver_config=ATHENAPK_VL2._replace(riemann_solver=HLLC),
             num_cells=NUM_CELLS,
+            **RESULT_OPTIONS,
         ),
         0.5,
     ),
     (
-        "FV (VL2, HLLE)",
+        R5FD_LABEL,
         SimulationConfig(
-            solver_mode=FINITE_VOLUME,
-            solver_config=FVSolverConfig(time_integrator=VL2, riemann_solver=HLL),
+            solver_mode=FINITE_DIFFERENCE,
+            solver_config=FD_RIEMANN_IDEAL_GAS,
             num_cells=NUM_CELLS,
+            **RESULT_OPTIONS,
         ),
-        0.5,
-    ),
-    (
-        "FD (WENO-Z)",
-        SimulationConfig(
-            solver_config=FDSolverConfig(weno_z=True),
-            num_cells=NUM_CELLS,
-        ),
-        0.75,
+        1.0,
     ),
 ]
+
+# The contact discontinuity of the exact solution at t = 0.2 separates the
+# densities 0.4263 (left) and 0.2656 (right); the cells strictly between these
+# values (with a margin of 5 % of the jump) measure its numerical width.
+CONTACT_WINDOW = (0.55, 0.80)
+CONTACT_DENSITIES = (0.42632, 0.26557)
 
 
 def density_rises(density):
@@ -139,6 +150,24 @@ def density_rises(density):
     """
     rises = np.maximum(np.diff(density), 0.0)
     return rises.max(), rises.sum()
+
+
+def contact_width(positions, density):
+    """
+    The number of cells across the numerical contact discontinuity.
+
+    Args:
+        positions: The cell centres.
+        density: The numerical density on the cell centres.
+
+    Returns:
+        The number of cells inside ``CONTACT_WINDOW`` whose density lies between
+        the two exact plateau densities, 5 % of the jump away from either.
+    """
+    left, right = CONTACT_DENSITIES
+    margin = 0.05 * (left - right)
+    window = (positions > CONTACT_WINDOW[0]) & (positions < CONTACT_WINDOW[1])
+    return int(np.sum(window & (density < left - margin) & (density > right + margin)))
 
 
 def run_shock_tube1D():
@@ -219,19 +248,31 @@ def run_shock_tube1D():
             helper_data,
         )
 
-        final_state = time_integration(
+        start = time.time()
+        result = time_integration(
             initial_state,
             config,
             params,
             registered_variables,
         )
+        final_state = result.final_state
+        wall_time = time.time() - start
 
-        largest_rise, total_rise = density_rises(
-            np.asarray(final_state[registered_variables.density_index])
+        density = np.asarray(final_state[registered_variables.density_index])
+        positions = np.asarray(helper_data.geometric_centers).ravel()
+        exact_density = np.asarray(
+            sod_shock_tube_solution(config, registered_variables, params, helper_data)[
+                registered_variables.density_index
+            ]
         )
+        largest_rise, total_rise = density_rises(density)
         print(
-            f"{label}: largest density rise between neighbouring cells "
-            f"{largest_rise:.3e}, sum of the rises {total_rise:.3e}"
+            f"{label}: C_cfl {cfl}, {int(result.num_iterations)} steps, "
+            f"wall time with compilation {wall_time:.1f} s, "
+            f"{final_state.dtype}; largest density rise between neighbouring cells "
+            f"{largest_rise:.3e}, sum of the rises {total_rise:.3e}; mean |density - exact| "
+            f"{np.mean(np.abs(density - exact_density)):.4e}; cells across the contact "
+            f"{contact_width(positions, density)}"
         )
 
         ax_density.plot(
@@ -263,8 +304,9 @@ def run_shock_tube1D():
 
     figure_legend(fig)
 
-    out = FIG_DIR / "shock_tube1D_test.svg"
+    out = layout_path(FIG_DIR / "shock_tube1D_test.svg")
     fig.savefig(out)
+    fig.savefig(out.with_suffix(".png"))
     plt.close(fig)
     print(f"saved {out}")
 

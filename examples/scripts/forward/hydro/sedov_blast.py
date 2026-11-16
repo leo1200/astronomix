@@ -1,28 +1,32 @@
-"""Sedov-Taylor blast wave — paper figure (3x3 layout at 256^3).
+"""Sedov-Taylor blast wave — paper figure (2x3 layout at 256^3).
 
 Generates ``figures/sedov_blast_<N>.png`` (and a ``.pdf`` copy): radial
 profiles (density, |v|, pressure) of the spherical Sedov-Taylor blast at
-t = 0.1 compared with the exact self-similar solution, for three solvers, one
-per row, all at the same resolution:
+t = 0.1 compared with the exact self-similar solution, for the two schemes of
+the paper, one per row, at the same resolution:
 
-    row 0:  FV (VL2, HLLE)
-    row 1:  FV (VL2, HLLC)
-    row 2:  FD (WENO-Z)
+    row 0:  VL2-FV
+    row 1:  R5-FD
 
-The finite-volume rows use AthenaPK's VL2 scheme with the safeguards AthenaPK
-uses for strong shocks: the first-order flux correction and the density and
-pressure floors. The finite-difference row uses WENO-Z weights alone (the
-test needs no positivity-preserving WENO). ``--without-fofc`` runs the
-finite-volume rows without these safeguards (cached and plotted separately, as
-``sedov_blast_<N>_without_fofc``) to show whether they are needed.
+VL2-FV is the finite-volume scheme of AthenaPK (preset ``ATHENAPK_VL2``: van
+Leer predictor-corrector, PLM with van Leer slopes, first-order flux
+correction) at C_cfl = 0.3 with AthenaPK's density and pressure floors. It
+runs here with the HLLE Riemann solver, the one exception from its standard
+hydrodynamic configuration (HLLC): with HLLC the scheme shows the carbuncle
+instability at the grid-aligned parts of the shock front. The HLLC run is
+made once as a diagnostic and is not drawn. R5-FD is the fifth-order
+finite-difference scheme with a Riemann solver (preset
+``FD_RIEMANN_IDEAL_GAS``: HLLC flux with bounded outer speeds, SSPRK(5,4)) at
+C_cfl = 1.0, without floors. All runs are in single precision; on a GPU R5-FD
+runs its Pallas kernels.
 
 Each run is cached separately under ``data/sedov_<key>_<N>.npz`` (binned radial
-profiles and their spread, a scatter subsample and a central density slice),
-so the figure can be re-styled without re-running any simulation. Pass
-``--rerun`` to recompute. Besides the figure, the script prints per run the
-extrema of the final state and the largest spread of |v| within a radial bin
-around the shock front, which measures the carbuncle instability of the HLLC
-solver.
+profiles and their spread, a scatter subsample and a central density slice,
+the number of steps and the wall time), so the figure can be re-styled without
+re-running any simulation. Pass ``--rerun`` to recompute. Besides the figure,
+the script prints per run the extrema of the final state and the largest
+spread of |v| within a radial bin around the shock front, which measures the
+carbuncle instability.
 
 Resolution can be overridden for a quick smoke test:
 
@@ -43,6 +47,7 @@ autocvd(num_gpus=1)
 
 # general
 import sys
+import time
 
 # jax
 import jax.numpy as jnp
@@ -66,12 +71,16 @@ from astronomix import (
     HLL,
     HLLC,
     PERIODIC_BOUNDARY,
-    VL2,
+)
+from astronomix.option_classes.presets import (
+    ATHENAPK_VL2,
+    FD_RIEMANN_IDEAL_GAS,
 )
 from astronomix.option_classes.simulation_config import POSITIVITY_HARD_FLOOR
 from astronomix.plotting_helpers.paper_style import (
     GUIDE_COLOR,
     TEXT_WIDTH,
+    layout_path,
 )
 
 # astronomix containers
@@ -81,8 +90,7 @@ from astronomix import (
     BoundarySettings,
     BoundarySettings1D,
     PositivityConfig,
-    FDSolverConfig,
-    FVSolverConfig,
+    SnapshotSettings,
 )
 
 # astronomix functions
@@ -104,9 +112,10 @@ from _common import (
     DATA_DIR,
     EXACT_COLOR,
     FIG_DIR,
-    FD_COLOR,
-    FV_HLLC_COLOR,
-    FV_HLL_COLOR,
+    R5FD_COLOR,
+    R5FD_LABEL,
+    VL2FV_COLOR,
+    VL2FV_LABEL,
     rerun_requested,
 )
 
@@ -126,10 +135,10 @@ SMOOTH_CELLS = 2.0
 NUM_BINS = 200
 NUM_SCATTER = 80_000
 
-# CFL numbers: AthenaPK's 3D value for the finite-volume VL2 scheme; the
-# finite-difference run keeps the C_cfl = 0.4 this test always used.
+# CFL numbers: AthenaPK's 3D value for VL2-FV, the standard C_cfl = 1.0 of
+# R5-FD.
 FINITE_VOLUME_CFL = 0.3
-FINITE_DIFFERENCE_CFL = 0.4
+FINITE_DIFFERENCE_CFL = 1.0
 
 # AthenaPK's density and pressure floors (dfloor / pfloor) for the
 # finite-volume runs, as in its Sedov validation case; far below the smallest
@@ -142,12 +151,17 @@ PRESSURE_FLOOR = 1e-8
 SHOCK_SHELL = (0.85, 1.05)
 
 # One entry per solver row in the figure, as
-# (key, label, color, solver_mode, riemann_solver). The finite-difference
-# scheme has no Riemann solver.
+# (key, label, color, solver_mode, riemann_solver). R5-FD takes its Riemann
+# flux from the preset. VL2-FV runs with HLLE here (see the module docstring).
 RUNS = [
-    ("fv_vl2_hlle", "FV (VL2, HLLE)", FV_HLL_COLOR, FINITE_VOLUME, HLL),
-    ("fv_vl2_hllc", "FV (VL2, HLLC)", FV_HLLC_COLOR, FINITE_VOLUME, HLLC),
-    ("fd", "FD (WENO-Z)", FD_COLOR, FINITE_DIFFERENCE, None),
+    ("vl2fv_hlle", VL2FV_LABEL, VL2FV_COLOR, FINITE_VOLUME, HLL),
+    ("r5fd", R5FD_LABEL, R5FD_COLOR, FINITE_DIFFERENCE, None),
+]
+
+# Runs made for the printed diagnostics only (not drawn): VL2-FV with its
+# standard HLLC solver, which quantifies the carbuncle instability.
+DIAGNOSTIC_RUNS = [
+    ("vl2fv_hllc", f"{VL2FV_LABEL} with HLLC (not drawn)", VL2FV_COLOR, FINITE_VOLUME, HLLC),
 ]
 
 
@@ -163,27 +177,15 @@ def _resolution_from_argv():
     return 256
 
 
-def _strong_shock_safeguards_from_argv():
-    """Return whether the finite-volume runs use AthenaPK's safeguards.
-
-    Returns:
-        False when ``--without-fofc`` was passed (no first-order flux
-        correction and no floors), True otherwise.
-    """
-    return "--without-fofc" not in sys.argv
-
-
-def make_config(solver_mode, riemann_solver, num_cells, strong_shock_safeguards):
+def make_config(solver_mode, riemann_solver, num_cells):
     """Build the simulation configuration for one Sedov solver row.
 
     Args:
-        solver_mode: The solver family, FINITE_VOLUME or FINITE_DIFFERENCE.
-        riemann_solver: The Riemann solver of the finite-volume scheme (HLL
-            or HLLC); not read for the finite-difference scheme.
+        solver_mode: The scheme: FINITE_VOLUME (VL2-FV) or FINITE_DIFFERENCE
+            (R5-FD).
+        riemann_solver: The Riemann solver of VL2-FV (HLL or HLLC); not read
+            for R5-FD.
         num_cells: The number of cells per dimension (cubic domain).
-        strong_shock_safeguards: Whether the finite-volume scheme uses
-            AthenaPK's first-order flux correction and its density and
-            pressure floors.
 
     Returns:
         The assembled :class:`SimulationConfig`.
@@ -200,50 +202,47 @@ def make_config(solver_mode, riemann_solver, num_cells, strong_shock_safeguards)
         progress_bar=True,
         mhd=False,
         boundary_settings=BoundarySettings(periodic, periodic, periodic),
+        # Return the step count and the runtime with the final state.
+        print_elapsed_time=True,
+        return_snapshots=True,
+        snapshot_settings=SnapshotSettings(return_final_state=True),
     )
     if solver_mode == FINITE_DIFFERENCE:
         return SimulationConfig(
-            solver_config=FDSolverConfig(weno_z=True),
+            solver_config=FD_RIEMANN_IDEAL_GAS,
             **common_settings,
         )
-    if strong_shock_safeguards:
-        positivity_config = PositivityConfig(per_step_mode=POSITIVITY_HARD_FLOOR)
-    else:
-        positivity_config = PositivityConfig()
+    # AthenaPK's floors act as hard floors after every step.
     return SimulationConfig(
-        solver_config=FVSolverConfig(
-            time_integrator=VL2,
-            riemann_solver=riemann_solver,
-            first_order_flux_correction=strong_shock_safeguards,
-        ),
-        positivity_config=positivity_config,
+        solver_config=ATHENAPK_VL2._replace(riemann_solver=riemann_solver),
+        positivity_config=PositivityConfig(per_step_mode=POSITIVITY_HARD_FLOOR),
         **common_settings,
     )
 
 
-def simulate(solver_mode, riemann_solver, num_cells, strong_shock_safeguards):
+def simulate(solver_mode, riemann_solver, num_cells):
     """Run one 3D Sedov simulation and reduce it to radial diagnostics.
 
     Args:
-        solver_mode: The solver family, FINITE_VOLUME or FINITE_DIFFERENCE.
-        riemann_solver: The Riemann solver of the finite-volume scheme.
+        solver_mode: The scheme: FINITE_VOLUME (VL2-FV) or FINITE_DIFFERENCE
+            (R5-FD).
+        riemann_solver: The Riemann solver of VL2-FV.
         num_cells: The number of cells per dimension (cubic domain).
-        strong_shock_safeguards: Whether the finite-volume scheme uses the
-            first-order flux correction and the floors.
 
     Returns:
         A dict of numpy arrays holding the binned radial means and standard
         deviations (density, |v|, pressure), a reproducible scatter subsample
         of the raw cells, the central density slice, the extrema of the final
-        state and the maximum domain radius — everything the figure and the
-        printed diagnostics need, cached to disk.
+        state, the maximum domain radius, the number of steps, the runtime of
+        the time loop, the wall time with compilation and the precision —
+        everything the figure and the printed diagnostics need, cached to disk.
     """
 
     # -------------------------------------------------------------
     # ============ ↓ Initial condition (energy injection) ↓ =======
     # -------------------------------------------------------------
 
-    config = make_config(solver_mode, riemann_solver, num_cells, strong_shock_safeguards)
+    config = make_config(solver_mode, riemann_solver, num_cells)
     helper_data = get_helper_data(config)
     registered_variables = get_registered_variables(config)
 
@@ -290,7 +289,10 @@ def simulate(solver_mode, riemann_solver, num_cells, strong_shock_safeguards):
     # ============ ↑ Initial condition (energy injection) ↑ =======
     # -------------------------------------------------------------
 
-    result = time_integration(initial_state, config, params, registered_variables)
+    start = time.time()
+    integration = time_integration(initial_state, config, params, registered_variables)
+    result = integration.final_state
+    wall_time = time.time() - start
 
     # -------------------------------------------------------------
     # ================= ↓ Radial reduction / binning ↓ ============
@@ -354,15 +356,12 @@ def simulate(solver_mode, riemann_solver, num_cells, strong_shock_safeguards):
         min_pressure=np.asarray(jnp.min(pressure_flat)),
         all_finite=np.asarray(jnp.all(jnp.isfinite(result))),
         domain_max_r=np.asarray(domain_max_r),
+        num_iterations=np.asarray(int(integration.num_iterations)),
+        runtime=np.asarray(float(integration.runtime)),
+        wall_time=np.asarray(wall_time),
+        C_cfl=np.asarray(float(params.C_cfl)),
+        precision=np.asarray(str(result.dtype)),
     )
-
-
-def run_key(key, solver_mode, strong_shock_safeguards):
-    """Return the cache key of a run, marking finite-volume runs without the
-    strong-shock safeguards."""
-    if solver_mode == FINITE_VOLUME and not strong_shock_safeguards:
-        return f"{key}_without_fofc"
-    return key
 
 
 def cache_path(key, num_cells):
@@ -370,26 +369,25 @@ def cache_path(key, num_cells):
     return DATA_DIR / f"sedov_{key}_{num_cells}.npz"
 
 
-def get_run(key, solver_mode, riemann_solver, num_cells, strong_shock_safeguards, rerun):
+def get_run(key, solver_mode, riemann_solver, num_cells, rerun):
     """Load the cached diagnostics for one run, computing them if needed.
 
     Args:
         key: The short run identifier used in the cache filename.
-        solver_mode: The solver family, FINITE_VOLUME or FINITE_DIFFERENCE.
-        riemann_solver: The Riemann solver of the finite-volume scheme.
+        solver_mode: The scheme: FINITE_VOLUME (VL2-FV) or FINITE_DIFFERENCE
+            (R5-FD).
+        riemann_solver: The Riemann solver of VL2-FV.
         num_cells: The number of cells per dimension (cubic domain).
-        strong_shock_safeguards: Whether the finite-volume scheme uses the
-            first-order flux correction and the floors.
         rerun: When True, recompute and overwrite the cache instead of reusing it.
 
     Returns:
         The dict of radial diagnostics produced by :func:`simulate`.
     """
-    path = cache_path(run_key(key, solver_mode, strong_shock_safeguards), num_cells)
+    path = cache_path(key, num_cells)
     if path.exists() and not rerun:
         return dict(np.load(path))
     print(f"running Sedov {key} at {num_cells}^3 ...")
-    data = simulate(solver_mode, riemann_solver, num_cells, strong_shock_safeguards)
+    data = simulate(solver_mode, riemann_solver, num_cells)
     np.savez(path, **data)
     print(f"  cached -> {path}")
     return data
@@ -413,10 +411,10 @@ def exact_solution(domain_max_r):
 
 def print_diagnostics(label, run_data, r_exact, sol):
     """
-    Print the extrema of a run's final state and the carbuncle measures: the
-    largest |v| of any cell and the largest standard deviation of |v| within
-    a radial bin around the shock front (``SHOCK_SHELL``), both relative to
-    the exact post-shock velocity.
+    Print the steps and the wall time of a run, the extrema of its final state
+    and the carbuncle measures: the largest |v| of any cell and the largest
+    standard deviation of |v| within a radial bin around the shock front
+    (``SHOCK_SHELL``), both relative to the exact post-shock velocity.
 
     Args:
         label: The run's label.
@@ -433,7 +431,10 @@ def print_diagnostics(label, run_data, r_exact, sol):
     )
     shell_velocity_spread = run_data["spread_v"][in_shell].max() / post_shock_velocity
     print(
-        f"{label}: min density {float(run_data['min_density']):.3e}, "
+        f"{label}: C_cfl {float(run_data['C_cfl'])}, {int(run_data['num_iterations'])} steps, "
+        f"time loop {float(run_data['runtime']):.1f} s, wall time with compilation "
+        f"{float(run_data['wall_time']):.1f} s, {run_data['precision']}; "
+        f"min density {float(run_data['min_density']):.3e}, "
         f"min pressure {float(run_data['min_pressure']):.3e}, "
         f"finite {bool(run_data['all_finite'])}, "
         f"max |v| {float(run_data['max_velocity']) / post_shock_velocity:.3f} and largest "
@@ -441,15 +442,18 @@ def print_diagnostics(label, run_data, r_exact, sol):
     )
 
 
-def plot(num_cells, strong_shock_safeguards, rerun):
-    """Draw the Sedov figure (one solver per row, three fields per column).
+def plot(num_cells, rerun):
+    """Draw the Sedov figure (one scheme per row, three fields per column).
 
     Args:
         num_cells: The number of cells per dimension (cubic domain).
-        strong_shock_safeguards: Whether the finite-volume rows use the
-            first-order flux correction and the floors.
         rerun: When True, recompute each run's cache before plotting.
     """
+    # The diagnostic runs are only printed.
+    for key, label, _, solver_mode, riemann_solver in DIAGNOSTIC_RUNS:
+        run_data = get_run(key, solver_mode, riemann_solver, num_cells, rerun)
+        print_diagnostics(label, run_data, *exact_solution(float(run_data["domain_max_r"])))
+
     use_paper_style()
     fig, axes = plt.subplots(
         len(RUNS),
@@ -462,14 +466,7 @@ def plot(num_cells, strong_shock_safeguards, rerun):
     col_labels = ["density", r"$|v|$", "pressure"]
 
     for row_index, (key, label, color, solver_mode, riemann_solver) in enumerate(RUNS):
-        run_data = get_run(
-            key,
-            solver_mode,
-            riemann_solver,
-            num_cells,
-            strong_shock_safeguards,
-            rerun,
-        )
+        run_data = get_run(key, solver_mode, riemann_solver, num_cells, rerun)
         domain_max_r = float(run_data["domain_max_r"])
         r_exact, sol = exact_solution(domain_max_r)
         print_diagnostics(label, run_data, r_exact, sol)
@@ -539,10 +536,7 @@ def plot(num_cells, strong_shock_safeguards, rerun):
     ]
     figure_legend(fig, handles, labels, markerscale=4)
 
-    figure_name = f"sedov_blast_{num_cells}"
-    if not strong_shock_safeguards:
-        figure_name += "_without_fofc"
-    out = FIG_DIR / f"{figure_name}.png"
+    out = layout_path(FIG_DIR / f"sedov_blast_{num_cells}.png")
     fig.savefig(out)
     fig.savefig(out.with_suffix(".pdf"))
     plt.close(fig)
@@ -550,8 +544,4 @@ def plot(num_cells, strong_shock_safeguards, rerun):
 
 
 if __name__ == "__main__":
-    plot(
-        _resolution_from_argv(),
-        _strong_shock_safeguards_from_argv(),
-        rerun_requested(),
-    )
+    plot(_resolution_from_argv(), rerun_requested())

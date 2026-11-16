@@ -1,24 +1,21 @@
 """
-3D circularly polarized Alfvén wave: L1 convergence and single-GPU runtime of
-astronomix (Pallas backend) against AthenaPK -- the paper's convergence figure
-and single-GPU performance figure.
+3D circularly polarized Alfvén wave: L1 convergence of the two schemes of the
+paper -- the paper's convergence figure -- and their single-GPU runtime.
 
 The wave (grid 2N x N x N, box 3 x 1.5 x 1.5, five periods to t = 5) is run for
-N = 8 ... 128 with
+N = 8 ... 128 with both schemes in their standard configuration:
 
-* FV (Pallas): AthenaPK's scheme, VL2 + PLM + HLLD + GLM, C_cfl = 0.3,
-* FD (Pallas): WENO-Z, SSPRK4, C_cfl = 1.5 (IEEE square root),
+* VL2-FV: AthenaPK's scheme (preset ``ATHENAPK_VL2``: VL2 + PLM + HLLD + GLM +
+  first-order flux correction), C_cfl = 0.3,
+* R5-FD: the fifth-order finite-difference scheme with a Riemann solver
+  (preset ``FD_RIEMANN_IDEAL_GAS``: HLLD flux with bounded speeds, flux-form
+  constrained transport, SSPRK(5,4)), C_cfl = 1.0.
 
-* FD in the setup of the supersonic turbulence (Pallas): WENO-Z with
-  positivity-preserving WENO and the upwind dissipation of the CT edge EMFs
-  (``ct_upwind_dissipation``, strength 0.03), C_cfl = 0.75; drawn in the
-  convergence figure, it must keep the fifth order,
-
-and three diagnostics that are not drawn: FD with positivity-preserving WENO at
-C_cfl = 0.75 (the CFL bound of the positivity proof; it must keep the fifth
-order), FD at C_cfl = 0.75 without PP (separates the effect of the CFL number
-from that of PP) and FD with the approximate reciprocal square root
-(``BackendConfig.use_approximate_rsqrt``).
+The convergence figure draws these two curves and the second- and fifth-order
+guide lines. The compiled Pallas kernels of R5-FD exist in single precision
+only: in double precision (the default here, which the convergence figure
+needs) R5-FD runs its array form, so the double-precision runtimes of R5-FD are
+not those of the kernels; ``--single`` times the kernels.
 
 Timing: every run is executed once cold (compilation plus first run) and then
 repeated warm until at least three repetitions and one second of wall time are
@@ -36,18 +33,19 @@ Results are stored per GPU generation (the node tag comes from the live device):
     pytests/mhd/data/astronomix/<node>/alfven_wave3D_<dp|sp>_convergence_<benchmark>.npz
     pytests/mhd/figures/<node>/alfven_wave3D_<dp|sp>_{convergence,runtime}.{svg,pdf,png}
 
-with the AthenaPK references of the same node
+The runtime figure (not the convergence figure) overlays the AthenaPK VL2+PLM
+reference of the same node when one is stored
 (``pytests/mhd/data/athenapk/<node>/``, written by
-``examples/scripts/validation/athenapk_vl2/athenapk_alfven_reference.py``)
-overlaid. Usage:
+``examples/scripts/validation/athenapk_vl2/athenapk_alfven_reference.py``).
+Usage:
 
     PYTHONPATH=<repo> python alfven_convergence.py [--single] [--resolutions 8 16 32 64 128]
-        [--benchmarks fv_vl2 fd_wenoz ...]
+        [--benchmarks vl2fv r5fd]
     PYTHONPATH=<repo> python alfven_convergence.py --replot [--node gh200] [--single]
 
 ``--single`` runs in single precision (``jax_enable_x64`` off; a separate
 process, since the flag is global). ``--replot`` redraws the figures on the CPU
-from the stored data.
+from the stored data and prints the errors and the measured orders.
 """
 
 # general
@@ -97,16 +95,14 @@ jax.config.update("jax_enable_x64", not ARGUMENTS.single)
 
 # astronomix constants
 from astronomix.option_classes.simulation_config import (
+    FINITE_DIFFERENCE,
     FINITE_VOLUME,
-    HLLD,
-    PALLAS,
-    VL2,
+)
+from astronomix.option_classes.presets import (
+    ATHENAPK_VL2,
+    FD_RIEMANN_IDEAL_GAS,
 )
 from astronomix.plotting_helpers.paper_style import (
-    ATHENAPK_COLOR,
-    ATHENAPK_THIRD_ORDER_COLOR,
-    FD_COLOR,
-    FV_COLOR,
     GUIDE_COLOR,
     COLUMN_WIDTH,
     SINGLE_PANEL_WIDTH,
@@ -117,9 +113,6 @@ from astronomix.plotting_helpers.paper_style import (
 
 # astronomix containers
 from astronomix import (
-    BackendConfig,
-    FDSolverConfig,
-    FVSolverConfig,
     SimulationConfig,
     SimulationParams,
     SnapshotSettings,
@@ -140,7 +133,15 @@ from astronomix.test_setups.mhd.alfven_wave3D import (
 from astronomix.plotting_helpers.paper_style import (
     figure_legend,
     use_paper_style,
-    variant_style,
+)
+
+# shared figure helpers
+from _common import (
+    R5FD_COLOR,
+    R5FD_LABEL,
+    REFERENCE_COLOR,
+    VL2FV_COLOR,
+    VL2FV_LABEL,
 )
 
 # The shared benchmark helpers live under pytests/; put that directory on the
@@ -187,93 +188,42 @@ COMMON_OPTIONS = dict(
     snapshot_settings=SnapshotSettings(return_final_state=True),
 )
 
-FV_LABEL = "FV (Pallas)"
-FD_LABEL = "FD (Pallas)"
-FD_PP_LABEL = "FD + PP (Pallas)"
-FD_TURBULENCE_LABEL = "FD + PP + upwind EMF (Pallas)"
-FD_CFL075_LABEL = "FD (Pallas), C_cfl 0.75"
-FD_RSQRT_LABEL = "FD (Pallas), approx. rsqrt"
+ATHENAPK_LABEL = "AthenaPK (VL2+PLM)"
 
-# The configurations, keyed by the name of their data files. The keys name the
-# scheme (not just the backend), so the files never mix with the earlier sweeps
-# (FV RK2, FD WENO-JS) stored for other nodes.
+# The two schemes, keyed by the name of their data files, on the default
+# backend (Pallas kernels on a GPU where the scheme has them in this
+# precision, see the module docstring).
 BENCHMARKS = dict(
-    fv_vl2=BenchmarkSpec(
-        label=FV_LABEL,
+    vl2fv=BenchmarkSpec(
+        label=VL2FV_LABEL,
         base_config=SimulationConfig(
             solver_mode=FINITE_VOLUME,
-            solver_config=FVSolverConfig(time_integrator=VL2, riemann_solver=HLLD),
-            backend_config=BackendConfig(backend=PALLAS),
+            solver_config=ATHENAPK_VL2,
             **COMMON_OPTIONS,
         ),
         cfl=0.3,
     ),
-    fd_wenoz=BenchmarkSpec(
-        label=FD_LABEL,
+    r5fd=BenchmarkSpec(
+        label=R5FD_LABEL,
         base_config=SimulationConfig(
-            solver_config=FDSolverConfig(weno_z=True),
-            backend_config=BackendConfig(backend=PALLAS),
+            solver_mode=FINITE_DIFFERENCE,
+            solver_config=FD_RIEMANN_IDEAL_GAS,
             **COMMON_OPTIONS,
         ),
-        cfl=1.5,
-    ),
-    fd_wenoz_pp=BenchmarkSpec(
-        label=FD_PP_LABEL,
-        base_config=SimulationConfig(
-            solver_config=FDSolverConfig(weno_z=True, weno_positivity_preserving=True),
-            backend_config=BackendConfig(backend=PALLAS),
-            **COMMON_OPTIONS,
-        ),
-        cfl=0.75,
-    ),
-    fd_wenoz_pp_uct=BenchmarkSpec(
-        label=FD_TURBULENCE_LABEL,
-        base_config=SimulationConfig(
-            solver_config=FDSolverConfig(
-                weno_z=True,
-                weno_positivity_preserving=True,
-                ct_upwind_dissipation=True,
-            ),
-            backend_config=BackendConfig(backend=PALLAS),
-            **COMMON_OPTIONS,
-        ),
-        cfl=0.75,
-    ),
-    fd_wenoz_cfl075=BenchmarkSpec(
-        label=FD_CFL075_LABEL,
-        base_config=SimulationConfig(
-            solver_config=FDSolverConfig(weno_z=True),
-            backend_config=BackendConfig(backend=PALLAS),
-            **COMMON_OPTIONS,
-        ),
-        cfl=0.75,
-    ),
-    fd_wenoz_rsqrt=BenchmarkSpec(
-        label=FD_RSQRT_LABEL,
-        base_config=SimulationConfig(
-            solver_config=FDSolverConfig(weno_z=True),
-            backend_config=BackendConfig(backend=PALLAS, use_approximate_rsqrt=True),
-            **COMMON_OPTIONS,
-        ),
-        cfl=1.5,
+        cfl=1.0,
     ),
 )
 
-# The curves of the two paper figures; the remaining benchmarks are diagnostics.
-CONVERGENCE_FIGURE_KEYS = ("fv_vl2", "fd_wenoz", "fd_wenoz_pp_uct")
-RUNTIME_FIGURE_KEYS = ("fv_vl2", "fd_wenoz")
+# The curves of the two figures.
+FIGURE_KEYS = ("vl2fv", "r5fd")
 
-# The colours of the schemes in all figures of the paper; the options of the
-# finite-difference scheme are drawn as variants of it.
+# The colours of the schemes in all figures of the paper.
 COLORS = {
-    FV_LABEL: FV_COLOR,
-    FD_LABEL: FD_COLOR,
-    FD_PP_LABEL: FD_COLOR,
-    FD_TURBULENCE_LABEL: FD_COLOR,
-    "AthenaPK (VL2+PLM)": ATHENAPK_COLOR,
-    "AthenaPK (RK3+PPM)": ATHENAPK_THIRD_ORDER_COLOR,
+    VL2FV_LABEL: VL2FV_COLOR,
+    R5FD_LABEL: R5FD_COLOR,
+    ATHENAPK_LABEL: REFERENCE_COLOR,
 }
-VARIANT_LABELS = (FD_PP_LABEL, FD_TURBULENCE_LABEL)
+MARKERS = {VL2FV_LABEL: "s", R5FD_LABEL: "o"}
 
 
 def error_indices(registered_variables):
@@ -457,7 +407,8 @@ def load_results(node: str, keys) -> dict:
 
 def athenapk_references(node: str) -> dict:
     """
-    The AthenaPK references measured on ``node`` in this precision.
+    The AthenaPK reference measured on ``node`` in this precision, for the
+    runtime figure.
 
     Only same-node references are overlaid: the runtime panels put astronomix
     and AthenaPK on shared axes, so mixing hardware there would invent a speed
@@ -477,8 +428,7 @@ def athenapk_references(node: str) -> dict:
     """
     suffix = "_single" if ARGUMENTS.single else ""
     candidates = {
-        "AthenaPK (VL2+PLM)": ATHENAPK_ROOT / node / f"cfl03_teams256_singleblock{suffix}",
-        "AthenaPK (RK3+PPM)": ATHENAPK_ROOT / node / f"cfl04_teams256_singleblock_rk3_ppm{suffix}",
+        ATHENAPK_LABEL: ATHENAPK_ROOT / node / f"cfl03_teams256_singleblock{suffix}",
     }
     references = {}
     for label, directory in candidates.items():
@@ -507,38 +457,55 @@ def save_figure(figure, directory: Path, stem: str) -> None:
         figure.savefig(layout_path(directory / f"{stem}.{extension}"))
 
 
+def print_convergence_orders(results: dict) -> None:
+    """
+    Print the errors, the measured convergence order between successive
+    resolutions, ``log(L1(N) / L1(2N)) / log 2``, the steps and the runtimes of
+    every scheme.
+
+    Args:
+        results: The stored sweeps by legend label.
+    """
+    for label, data in results.items():
+        resolutions = np.asarray(data["N_values"], dtype=float)
+        errors = np.asarray(data["l1_errors"])
+        orders = np.log(errors[:-1] / errors[1:]) / np.log(resolutions[1:] / resolutions[:-1])
+        print(
+            f"[alfven] {label} ({PRECISION_NAME}, C_cfl {float(data['cfl'])}): "
+            f"N {[int(value) for value in resolutions]}; "
+            f"L1 errors {', '.join(f'{error:.3e}' for error in errors)}; "
+            f"orders {', '.join(f'{order:.2f}' for order in orders)}; "
+            f"steps {', '.join(str(int(steps)) for steps in data['iterations'])}; "
+            f"runtimes [s] {', '.join(f'{runtime:.2f}' for runtime in data['runtimes'])}"
+        )
+
+
 def plot(node: str) -> None:
     """
     The convergence figure (L1 error against N) and the runtime figure (error
     against runtime, time per step against N) of one node. The AthenaPK
-    curves are dashed with large open markers so that the coinciding FV (VL2)
-    curve stays visible underneath. The total runtime against N is not drawn:
-    it is the time per step times the number of steps, which the larger
-    admissible CFL number of the finite-difference scheme reduces; the error
-    against runtime already accounts for it.
+    reference of the runtime figure is dashed with large open markers so that
+    a coinciding VL2-FV curve stays visible underneath. The total runtime
+    against N is not drawn: it is the time per step times the number of steps,
+    which the larger admissible CFL number of R5-FD reduces; the error against
+    runtime already accounts for it.
 
     Args:
         node: The storage tag.
     """
-    results = load_results(node, CONVERGENCE_FIGURE_KEYS)
+    results = load_results(node, FIGURE_KEYS)
     references = athenapk_references(node)
     if not results:
         raise SystemExit(f"no data for node {node!r}")
     resolutions = sorted({int(value) for data in results.values() for value in data["N_values"]})
-
-    reference_markers = {"AthenaPK (VL2+PLM)": "s", "AthenaPK (RK3+PPM)": "D"}
+    print_convergence_orders(results)
 
     def astronomix_style(label):
-        # Every astronomix run uses the Pallas backend, which the paper states
-        # once; the legend leaves the backend out.
-        shown = label.replace(" (Pallas)", "")
-        if label in VARIANT_LABELS:
-            return dict(marker="o", label=shown, **variant_style(COLORS[label]))
-        return dict(marker="o", color=COLORS[label], label=shown)
+        return dict(marker=MARKERS[label], color=COLORS[label], label=label)
 
     def reference_style(label):
         return dict(
-            marker=reference_markers[label],
+            marker="s",
             markersize=7,
             markerfacecolor="none",
             linestyle="--",
@@ -551,19 +518,18 @@ def plot(node: str) -> None:
     # -------------------------------------------------------------
     # =============== ↓ Convergence figure ↓ ======================
     # -------------------------------------------------------------
-    figure_error, axis_error = plt.subplots(figsize=(SINGLE_PANEL_WIDTH, 4.6 if TWO_COLUMN else 3.9), layout="constrained")
+    figure_error, axis_error = plt.subplots(figsize=(SINGLE_PANEL_WIDTH, 3.1), layout="constrained")
     for label, data in results.items():
         axis_error.loglog(data["N_values"], data["l1_errors"], **astronomix_style(label))
-    for label, data in references.items():
-        axis_error.loglog(data["N_values"], data["l1_errors_plotted"], **reference_style(label))
 
-    # Guide slopes for second (FV) and fifth (FD) order, anchored at the
-    # coarsest-grid errors.
+    # Guide slopes for second (VL2-FV) and fifth (R5-FD) order, each anchored
+    # at the coarsest-grid error of the scheme whose order it shows.
     resolution_array = np.array(resolutions, dtype=float)
-    first_errors = [data["l1_errors"][0] for data in results.values()]
+    second_order_start = results.get(VL2FV_LABEL, next(iter(results.values())))["l1_errors"][0]
+    fifth_order_start = results.get(R5FD_LABEL, next(iter(results.values())))["l1_errors"][0]
     axis_error.loglog(
         resolution_array,
-        max(first_errors) * (resolution_array / resolution_array[0]) ** -2.0,
+        second_order_start * (resolution_array / resolution_array[0]) ** -2.0,
         color=GUIDE_COLOR,
         linestyle="--",
         linewidth=1.0,
@@ -571,7 +537,7 @@ def plot(node: str) -> None:
     )
     axis_error.loglog(
         resolution_array,
-        min(first_errors) * (resolution_array / resolution_array[0]) ** -5.0,
+        fifth_order_start * (resolution_array / resolution_array[0]) ** -5.0,
         color=GUIDE_COLOR,
         linestyle=":",
         linewidth=1.0,
@@ -580,7 +546,7 @@ def plot(node: str) -> None:
     axis_error.set_xlabel(r"$N$ (grid $2N \times N \times N$)")
     axis_error.set_ylabel(r"average $L_1$ error")
     format_resolution_axis(axis_error, resolutions)
-    figure_legend(figure_error, ncols=1 if TWO_COLUMN else 2)
+    figure_legend(figure_error, ncols=2)
     save_figure(figure_error, FIGURE_ROOT / node, f"{NAME}_convergence")
     # -------------------------------------------------------------
     # =============== ↑ Convergence figure ↑ ======================
@@ -598,7 +564,7 @@ def plot(node: str) -> None:
         layout="constrained",
     )
     curves = []
-    for label in (BENCHMARKS[key].label for key in RUNTIME_FIGURE_KEYS):
+    for label in (BENCHMARKS[key].label for key in FIGURE_KEYS):
         if label in results:
             curves.append((results[label], results[label]["l1_errors"], astronomix_style(label)))
     for label, data in references.items():
@@ -630,7 +596,7 @@ def nodes_on_disk() -> list:
         directory.name
         for directory in DATA_ROOT.iterdir()
         if directory.is_dir()
-        and any(data_path(directory.name, key).exists() for key in CONVERGENCE_FIGURE_KEYS)
+        and any(data_path(directory.name, key).exists() for key in FIGURE_KEYS)
     )
 
 
