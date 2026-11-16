@@ -111,10 +111,11 @@ PAPER_FIGURES = [
     # --- differentiability ------------------------------------------------
     PaperFigure(
         "eigen_initialization",
-        [Step("differentiability/eigen_initialization.py")],
-        ["figures/eigenvalue_spectrum.png",       # paper: eigenvalue_spectrum_final
-         "figures/eigenmode_final_states.png",
-         "figures/eigenmode_transient_test.png"],
+        # the scheme with a Riemann flux, linearized in double precision
+        [Step("differentiability/eigen_initialization.py", ("--scheme", "riemann", "--double"))],
+        ["figures/eigenvalue_spectrum_riemann_fp64.png",  # paper: eigenvalue_spectrum_final
+         "figures/eigenmode_final_states_riemann_fp64.png",
+         "figures/eigenmode_transient_test_riemann_fp64.png"],
     ),
     PaperFigure(
         "sensitivity",
