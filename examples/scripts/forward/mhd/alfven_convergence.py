@@ -1,6 +1,6 @@
 """
 3D circularly polarized Alfvén wave: L1 convergence of the two schemes of the
-paper -- the paper's convergence figure -- and their single-GPU runtime.
+paper -- the paper's convergence figure.
 
 The wave (grid 2N x N x N, box 3 x 1.5 x 1.5, five periods to t = 5) is run for
 N = 8 ... 128 with both schemes in their standard configuration:
@@ -31,12 +31,13 @@ wave, ``cpaw.cpp``) is stored alongside.
 Results are stored per GPU generation (the node tag comes from the live device):
 
     pytests/mhd/data/astronomix/<node>/alfven_wave3D_<dp|sp>_convergence_<benchmark>.npz
-    pytests/mhd/figures/<node>/alfven_wave3D_<dp|sp>_{convergence,runtime}.{svg,pdf,png}
+    pytests/mhd/figures/<node>/alfven_wave3D_<dp|sp>_convergence.{svg,pdf,png}
 
-The runtime figure (not the convergence figure) overlays the AthenaPK VL2+PLM
-reference of the same node when one is stored
-(``pytests/mhd/data/athenapk/<node>/``, written by
-``examples/scripts/validation/athenapk_vl2/athenapk_alfven_reference.py``).
+The runtimes are stored with the errors, but this script draws no runtime
+figure: the paper's single-GPU performance figure (error against runtime and
+cell updates per second, with the AthenaPK reference) is measured and drawn by
+``alfven_spdp_runtime.py``.
+
 Usage:
 
     PYTHONPATH=<repo> python alfven_convergence.py [--single] [--resolutions 8 16 32 64 128]
@@ -44,7 +45,7 @@ Usage:
     PYTHONPATH=<repo> python alfven_convergence.py --replot [--node gh200] [--single]
 
 ``--single`` runs in single precision (``jax_enable_x64`` off; a separate
-process, since the flag is global). ``--replot`` redraws the figures on the CPU
+process, since the flag is global). ``--replot`` redraws the figure on the CPU
 from the stored data and prints the errors and the measured orders.
 """
 
@@ -58,7 +59,7 @@ import time
 from pathlib import Path
 
 PARSER = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-PARSER.add_argument("--replot", action="store_true", help="redraw the figures from stored data (CPU)")
+PARSER.add_argument("--replot", action="store_true", help="redraw the figure from stored data (CPU)")
 PARSER.add_argument("--single", action="store_true", help="single precision")
 PARSER.add_argument("--node", default=None, help="node tag to replot (default: every node on disk)")
 PARSER.add_argument("--resolutions", type=int, nargs="+", default=[8, 16, 32, 64, 128])
@@ -104,10 +105,7 @@ from astronomix.option_classes.presets import (
 )
 from astronomix.plotting_helpers.paper_style import (
     GUIDE_COLOR,
-    COLUMN_WIDTH,
     SINGLE_PANEL_WIDTH,
-    TEXT_WIDTH,
-    TWO_COLUMN,
     layout_path,
 )
 
@@ -139,7 +137,6 @@ from astronomix.plotting_helpers.paper_style import (
 from _common import (
     R5FD_COLOR,
     R5FD_LABEL,
-    REFERENCE_COLOR,
     VL2FV_COLOR,
     VL2FV_LABEL,
 )
@@ -162,12 +159,10 @@ from _benchmark_utils import (  # noqa: E402
 # hardware must never share a file (or a figure).
 DATA_ROOT = REPOSITORY / "pytests" / "mhd" / "data" / "astronomix"
 FIGURE_ROOT = REPOSITORY / "pytests" / "mhd" / "figures"
-ATHENAPK_ROOT = REPOSITORY / "pytests" / "mhd" / "data" / "athenapk"
 
 PRECISION_TAG = "sp" if ARGUMENTS.single else "dp"
 PRECISION_NAME = "single precision" if ARGUMENTS.single else "double precision"
 NAME = f"alfven_wave3D_{PRECISION_TAG}"
-TITLE = f"3D CP Alfvén wave ({PRECISION_NAME})"
 
 # Robust timing of the warm repetitions (see _benchmark_utils._run_simulation:
 # a sporadic ~0.1 s one-off cost hits roughly one run in three, so the fastest
@@ -187,8 +182,6 @@ COMMON_OPTIONS = dict(
     return_snapshots=True,
     snapshot_settings=SnapshotSettings(return_final_state=True),
 )
-
-ATHENAPK_LABEL = "AthenaPK (VL2+PLM)"
 
 # The two schemes, keyed by the name of their data files, on the default
 # backend (Pallas kernels on a GPU where the scheme has them in this
@@ -214,14 +207,13 @@ BENCHMARKS = dict(
     ),
 )
 
-# The curves of the two figures.
+# The curves of the figure.
 FIGURE_KEYS = ("vl2fv", "r5fd")
 
 # The colours of the schemes in all figures of the paper.
 COLORS = {
     VL2FV_LABEL: VL2FV_COLOR,
     R5FD_LABEL: R5FD_COLOR,
-    ATHENAPK_LABEL: REFERENCE_COLOR,
 }
 MARKERS = {VL2FV_LABEL: "s", R5FD_LABEL: "o"}
 
@@ -405,43 +397,6 @@ def load_results(node: str, keys) -> dict:
     return results
 
 
-def athenapk_references(node: str) -> dict:
-    """
-    The AthenaPK reference measured on ``node`` in this precision, for the
-    runtime figure.
-
-    Only same-node references are overlaid: the runtime panels put astronomix
-    and AthenaPK on shared axes, so mixing hardware there would invent a speed
-    difference that is really a GPU difference.
-
-    The L1 error drawn is the one in astronomix's definition (primitive
-    variables against the discrete initial state, ``l1_errors_primitive``),
-    so that every curve of the figure uses the same norm; references without it
-    fall back to AthenaPK's own error.
-
-    Args:
-        node: The storage tag.
-
-    Returns:
-        A dict from legend label to the reference arrays, with the plotted error
-        in ``l1_errors_plotted``.
-    """
-    suffix = "_single" if ARGUMENTS.single else ""
-    candidates = {
-        ATHENAPK_LABEL: ATHENAPK_ROOT / node / f"cfl03_teams256_singleblock{suffix}",
-    }
-    references = {}
-    for label, directory in candidates.items():
-        path = directory / "athenapk_alfven_convergence.npz"
-        if not path.exists():
-            print(f"[alfven] no AthenaPK reference {label!r} on {node}: {path}")
-            continue
-        data = dict(np.load(path))
-        data["l1_errors_plotted"] = data.get("l1_errors_primitive", data["l1_errors"])
-        references[label] = data
-    return references
-
-
 def format_resolution_axis(axis, resolutions) -> None:
     """Log scale with one labelled tick per resolution (as _benchmark_utils._format_xaxis)."""
     axis.set_xscale("log")
@@ -482,36 +437,17 @@ def print_convergence_orders(results: dict) -> None:
 
 def plot(node: str) -> None:
     """
-    The convergence figure (L1 error against N) and the runtime figure (error
-    against runtime, time per step against N) of one node. The AthenaPK
-    reference of the runtime figure is dashed with large open markers so that
-    a coinciding VL2-FV curve stays visible underneath. The total runtime
-    against N is not drawn: it is the time per step times the number of steps,
-    which the larger admissible CFL number of R5-FD reduces; the error against
-    runtime already accounts for it.
+    The convergence figure of one node: the L1 error of the two schemes against
+    N with second- and fifth-order guide lines.
 
     Args:
         node: The storage tag.
     """
     results = load_results(node, FIGURE_KEYS)
-    references = athenapk_references(node)
     if not results:
         raise SystemExit(f"no data for node {node!r}")
     resolutions = sorted({int(value) for data in results.values() for value in data["N_values"]})
     print_convergence_orders(results)
-
-    def astronomix_style(label):
-        return dict(marker=MARKERS[label], color=COLORS[label], label=label)
-
-    def reference_style(label):
-        return dict(
-            marker="s",
-            markersize=7,
-            markerfacecolor="none",
-            linestyle="--",
-            color=COLORS[label],
-            label=label,
-        )
 
     use_paper_style()
 
@@ -520,7 +456,7 @@ def plot(node: str) -> None:
     # -------------------------------------------------------------
     figure_error, axis_error = plt.subplots(figsize=(SINGLE_PANEL_WIDTH, 3.1), layout="constrained")
     for label, data in results.items():
-        axis_error.loglog(data["N_values"], data["l1_errors"], **astronomix_style(label))
+        axis_error.loglog(data["N_values"], data["l1_errors"], marker=MARKERS[label], color=COLORS[label], label=label)
 
     # Guide slopes for second (VL2-FV) and fifth (R5-FD) order, each anchored
     # at the coarsest-grid error of the scheme whose order it shows.
@@ -551,41 +487,8 @@ def plot(node: str) -> None:
     # -------------------------------------------------------------
     # =============== ↑ Convergence figure ↑ ======================
     # -------------------------------------------------------------
-
-    # -------------------------------------------------------------
-    # =============== ↓ Runtime figure ↓ ==========================
-    # -------------------------------------------------------------
-    # Side by side in the single-column layout, stacked in one column in the
-    # two-column layout.
-    figure_runtime, (axis_error_runtime, axis_step) = plt.subplots(
-        2 if TWO_COLUMN else 1,
-        1 if TWO_COLUMN else 2,
-        figsize=(COLUMN_WIDTH, 5.0) if TWO_COLUMN else (TEXT_WIDTH, 2.7),
-        layout="constrained",
-    )
-    curves = []
-    for label in (BENCHMARKS[key].label for key in FIGURE_KEYS):
-        if label in results:
-            curves.append((results[label], results[label]["l1_errors"], astronomix_style(label)))
-    for label, data in references.items():
-        curves.append((data, data["l1_errors_plotted"], reference_style(label)))
-    for data, errors, style in curves:
-        milliseconds_per_step = 1e3 * np.asarray(data["runtimes"]) / np.asarray(data["iterations"])
-        axis_error_runtime.loglog(data["runtimes"], errors, **style)
-        axis_step.loglog(data["N_values"], milliseconds_per_step, **style)
-
-    axis_error_runtime.set_xlabel("runtime (s)")
-    axis_error_runtime.set_ylabel(r"average $L_1$ error")
-    axis_step.set_xlabel(r"$N$ (grid $2N \times N \times N$)")
-    axis_step.set_ylabel("time per step (ms)")
-    format_resolution_axis(axis_step, resolutions)
-    figure_legend(figure_runtime, ncols=2 if TWO_COLUMN else None)
-    save_figure(figure_runtime, FIGURE_ROOT / node, f"{NAME}_runtime")
-    # -------------------------------------------------------------
-    # =============== ↑ Runtime figure ↑ ==========================
-    # -------------------------------------------------------------
     plt.close("all")
-    print(f"[alfven] wrote {FIGURE_ROOT / node}/{NAME}_{{convergence,runtime}}.{{svg,pdf,png}}")
+    print(f"[alfven] wrote {FIGURE_ROOT / node}/{NAME}_convergence.{{svg,pdf,png}}")
 
 
 def nodes_on_disk() -> list:
