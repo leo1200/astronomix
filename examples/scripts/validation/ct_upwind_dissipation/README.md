@@ -40,9 +40,14 @@ does not help. The upwind EMF dissipation removes it at fifth order.
 
 `oblique_field_stability.py`: uniform isothermal state, `rho = 1`, `|B| = 1`
 along `--direction`, `beta = 1e-4`, random velocity of rms `1e-6`, `N x N x 8`
-periodic slab, float64, WENO-Z + positivity-preserving WENO, SSPRK4,
-`C_cfl = 0.75`, 5 Alfven crossing times. All perturbation modes of the exact
-problem are neutral.
+periodic slab, float64, 5 Alfven crossing times. All perturbation modes of the
+exact problem are neutral. `--scheme` selects `how-mhd` (WENO-Z flux splitting,
+SSPRK4, `C_cfl = 0.75`, the CT as published), `how-mhd-upwind` (the same with
+the term), `r5-fd` (`FD_RIEMANN_ISOTHERMAL`, `C_cfl = 1.0`) or `vl2-fv`
+(`ATHENAPK_VL2`, `C_cfl = 0.3`, gamma 1.0001).
+
+The following table was measured with the positivity-preserving WENO
+(`--scheme how-mhd --positivity-preserving`):
 
 | direction, N 256 | CT as before: max \|v.b\| 4.8e-6 -> | e-folding / t_A | with the term, kappa 1 | e-folding / t_A |
 |---|---|---|---|---|
@@ -59,6 +64,25 @@ grows like CT6 ((1, 1): +7.0 / t_A, (2, 1): +3.5); CT4 with a fourth-order
 face-to-centre interpolation grows more slowly ((1, 1): +3.7, (2, 1): +2.2) and
 converges at fourth order (CPAW orders 4.68, 4.32); only a two-point
 face-to-centre interpolation is stable, at second order.
+
+The schemes of the paper (N 256, `--chunks 100`; `--plot` draws
+`figures/oblique_field_growth.svg` from these histories). The rate is the
+slope of log max |v.b| between 30 times its smallest and one thirtieth of its
+largest value for the growing runs, over the second half for the others; a run
+stops when max |rho - 1| exceeds 0.9:
+
+| scheme | (1, 1): max \|v.b\| 4.8e-6 -> | rate / t_A | (2, 1): 4.9e-6 -> | rate / t_A |
+|---|---|---|---|---|
+| HOW-MHD (`how-mhd`) | 0.83 at t = 3.8 t_A (stopped) | +4.4 | 0.11 at t = 4.8 t_A (stopped) | +3.1 |
+| HOW-MHD, positivity-preserving WENO | 44 | +7.3 (second half) | 2.0e-3 | +3.4 (second half) |
+| HOW-MHD with the term, kappa 0.03 | 1.9e-6 | -0.01 | 1.8e-6 | -0.06 |
+| R5-FD | 6.0e-7 | -0.09 | 6.6e-7 | -0.07 |
+| VL2-FV | 1.8e-7 | -0.04 | 1.7e-7 | -0.10 |
+
+With the positivity-preserving WENO the seed first decays (to 3e-7 at 1.5 to
+1.75 t_A) before the modes near `(77, -80)` ((1, 1)) and `(15, -125)` ((2, 1))
+grow; without it the growth starts from the seed level and (1, 1) is led by
+modes near `(22, 117)`.
 
 Without the term, (2, 1) is stable at N 128, grows at +3.4 / t_A at N 256 and
 +6 to +9 / t_A at N 512; the growing perpendicular velocity sits near
@@ -121,7 +145,9 @@ crossing times at `C_cfl = 0.75`, 8 of 8 realisations survive with it against
 near-vacuum rarefaction).
 
 ```bash
-python oblique_field_stability.py --direction 1,1 --N 256                 # as before
-python oblique_field_stability.py --direction 1,1 --N 256 --ct-upwind 1   # with the upwind EMFs
+python oblique_field_stability.py --direction 1,1 --N 256 --positivity-preserving                 # first table, as before
+python oblique_field_stability.py --direction 1,1 --N 256 --positivity-preserving --ct-upwind 1   # first table, with the upwind EMFs
+python oblique_field_stability.py --direction 1,1 --N 256 --chunks 100 --scheme how-mhd           # also r5-fd, vl2-fv; 2,1
+python oblique_field_stability.py --plot
 JAX_PLATFORMS=cpu python -m pytest pytests/mhd/test_ct_upwind_dissipation.py
 ```
