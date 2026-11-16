@@ -1,20 +1,19 @@
-"""Sedov-Taylor blast wave — paper figure (2x3 layout at 256^3).
+"""Sedov-Taylor blast wave — paper figure (3x3 layout at 256^3).
 
 Generates ``figures/sedov_blast_<N>.png`` (and a ``.pdf`` copy): radial
 profiles (density, |v|, pressure) of the spherical Sedov-Taylor blast at
-t = 0.1 compared with the exact self-similar solution, for the two schemes of
-the paper, one per row, at the same resolution:
+t = 0.1 compared with the exact self-similar solution, one run per row, at the
+same resolution:
 
-    row 0:  VL2-FV
-    row 1:  R5-FD
+    row 0:  VL2-FV (its standard hydrodynamic solver, HLLC)
+    row 1:  VL2-FV with the HLLE Riemann solver
+    row 2:  R5-FD
 
 VL2-FV is the finite-volume scheme of AthenaPK (preset ``ATHENAPK_VL2``: van
 Leer predictor-corrector, PLM with van Leer slopes, first-order flux
-correction) at C_cfl = 0.3 with AthenaPK's density and pressure floors. It
-runs here with the HLLE Riemann solver, the one exception from its standard
-hydrodynamic configuration (HLLC): with HLLC the scheme shows the carbuncle
-instability at the grid-aligned parts of the shock front. The HLLC run is
-made once as a diagnostic and is not drawn. R5-FD is the fifth-order
+correction) at C_cfl = 0.3 with AthenaPK's density and pressure floors. With
+HLLC the scheme shows the carbuncle instability at the grid-aligned parts of
+the shock front; the HLLE row shows the same scheme without it. R5-FD is the fifth-order
 finite-difference scheme with a Riemann solver (preset
 ``FD_RIEMANN_IDEAL_GAS``: HLLC flux with bounded outer speeds, SSPRK(5,4)) at
 C_cfl = 1.0, without floors. All runs are in single precision; on a GPU R5-FD
@@ -152,16 +151,11 @@ SHOCK_SHELL = (0.85, 1.05)
 
 # One entry per solver row in the figure, as
 # (key, label, color, solver_mode, riemann_solver). R5-FD takes its Riemann
-# flux from the preset. VL2-FV runs with HLLE here (see the module docstring).
+# flux from the preset.
 RUNS = [
-    ("vl2fv_hlle", VL2FV_LABEL, VL2FV_COLOR, FINITE_VOLUME, HLL),
+    ("vl2fv_hllc", VL2FV_LABEL, VL2FV_COLOR, FINITE_VOLUME, HLLC),
+    ("vl2fv_hlle", f"{VL2FV_LABEL} (HLLE)", VL2FV_COLOR, FINITE_VOLUME, HLL),
     ("r5fd", R5FD_LABEL, R5FD_COLOR, FINITE_DIFFERENCE, None),
-]
-
-# Runs made for the printed diagnostics only (not drawn): VL2-FV with its
-# standard HLLC solver, which quantifies the carbuncle instability.
-DIAGNOSTIC_RUNS = [
-    ("vl2fv_hllc", f"{VL2FV_LABEL} with HLLC (not drawn)", VL2FV_COLOR, FINITE_VOLUME, HLLC),
 ]
 
 
@@ -449,11 +443,6 @@ def plot(num_cells, rerun):
         num_cells: The number of cells per dimension (cubic domain).
         rerun: When True, recompute each run's cache before plotting.
     """
-    # The diagnostic runs are only printed.
-    for key, label, _, solver_mode, riemann_solver in DIAGNOSTIC_RUNS:
-        run_data = get_run(key, solver_mode, riemann_solver, num_cells, rerun)
-        print_diagnostics(label, run_data, *exact_solution(float(run_data["domain_max_r"])))
-
     use_paper_style()
     fig, axes = plt.subplots(
         len(RUNS),
