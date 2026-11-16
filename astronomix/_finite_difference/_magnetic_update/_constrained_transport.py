@@ -352,7 +352,9 @@ def update_cell_center_fields(
     The Pallas implementation in ``_constrained_transport_pallas`` is
     used transparently when the Pallas backend is active and the
     predicate applies (3D MHD with the ideal gas, with either energy update,
-    or with the isothermal gas under ``scheme = RIEMANN_FLUX``).
+    or with the isothermal gas under ``scheme = RIEMANN_FLUX``). The kernel
+    computes the values; a derivative (forward or reverse mode) is taken of
+    the array form.
 
     Args:
         conserved_state: The conserved MHD state.
@@ -367,26 +369,17 @@ def update_cell_center_fields(
         The conserved state with updated cell-centered fields (and energy).
     """
     if _ct_update_cell_center_fields_pallas_supported(conserved_state, config):
-        if config.equation_of_state == IDEAL_GAS:
-            return _ct_update_cell_center_fields_pallas(
-                conserved_state,
-                bx_interface,
-                by_interface,
-                bz_interface,
-                config,
-                registered_variables,
-                params,
-            )
+        # the kernel computes the values, a derivative takes the array form; the
+        # parameters (read by the energy rebuild of the ideal gas) are an argument
+        # of the derivative rule, not a closed-over value
+        def kernel(state, bx, by, bz, parameters):
+            return _ct_update_cell_center_fields_pallas(state, bx, by, bz, config, registered_variables, parameters)
 
-        # the isothermal gas: the kernel computes the values, a derivative takes the array form
-        def kernel(state, bx, by, bz):
-            return _ct_update_cell_center_fields_pallas(state, bx, by, bz, config, registered_variables, params)
-
-        def array_form(state, bx, by, bz):
-            return _cell_center_fields_array_form(state, bx, by, bz, config, registered_variables, params)
+        def array_form(state, bx, by, bz, parameters):
+            return _cell_center_fields_array_form(state, bx, by, bz, config, registered_variables, parameters)
 
         return diffable_pallas_call_n(
-            (conserved_state, bx_interface, by_interface, bz_interface),
+            (conserved_state, bx_interface, by_interface, bz_interface, params),
             pallas_branch=kernel,
             native_branch=array_form,
         )

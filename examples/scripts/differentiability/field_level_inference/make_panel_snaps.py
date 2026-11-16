@@ -10,8 +10,9 @@ the optimisation, from ``_problem.py``) to
     t = f_post * t_end    (shortly after)
 
 and saves them with the times and the target image in one npz. The loss time
-comes from the optimisation's ``run_summary.json`` (``--summary``) or
-``--t-end``; without either it is recovered by a correlation scan: the evolution
+and the scheme come from the optimisation's ``run_summary.json`` (``--summary``;
+a summary without a scheme is one of the flux-splitting scheme) or from
+``--t-end`` and ``--scheme``; without a loss time it is recovered by a correlation scan: the evolution
 time whose z-projection correlates best with the logo. Correlation, not MSE,
 because the logo's contrast is only ~1 %, so an MSE of the projection is
 dominated by the overall amplitude and misses the narrow logo peak.
@@ -20,11 +21,13 @@ dominated by the overall amplitude and misses the narrow logo peak.
 # general
 import argparse
 import json
+import os
 
-# gpu selection
-from autocvd import autocvd
+# gpu selection (a single device already selected by the caller is kept)
+if "," in os.environ.get("CUDA_VISIBLE_DEVICES", ","):
+    from autocvd import autocvd
 
-autocvd(num_gpus=1)
+    autocvd(num_gpus=1)
 
 # jax
 import jax.numpy as jnp  # noqa: E402
@@ -34,6 +37,7 @@ import numpy as np  # noqa: E402
 
 # field-level inference problem
 from _problem import (  # noqa: E402
+    SCHEMES,
     finalized,
     logo_target,
     make_config,
@@ -54,6 +58,13 @@ def parse_arguments():
     """
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--resolution", type=int, default=128)
+    parser.add_argument(
+        "--scheme",
+        choices=SCHEMES,
+        default=None,
+        help="finite-difference scheme of the evolution; default: the scheme of the "
+        "summary, weno without one",
+    )
     parser.add_argument("--state", type=str, default="best_state.npy")
     parser.add_argument("--summary", type=str, default="", help="run_summary.json of the optimisation")
     parser.add_argument("--out", type=str, default="panel_snaps.npz")
@@ -77,13 +88,19 @@ def main():
     args = parse_arguments()
     t_end = args.t_end
     resolution = args.resolution
+    scheme = args.scheme
     if args.summary:
         with open(args.summary) as summary_file:
             summary = json.load(summary_file)
         t_end = summary["t_end"]
         resolution = summary["resolution"]
+        if scheme is None:
+            scheme = summary.get("scheme")
+    if scheme is None:
+        scheme = "weno"
+    print(f"scheme {scheme}", flush=True)
 
-    registered_variables, config = finalized(make_config(resolution))
+    registered_variables, config = finalized(make_config(resolution, scheme=scheme))
     density_index = registered_variables.density_index
     best_state = jnp.asarray(np.load(args.state))
     target = logo_target(resolution, float(best_state[density_index].sum()))
@@ -92,7 +109,7 @@ def main():
     def evolve(time):
         if time <= 0.0:
             return best_state[density_index]
-        final_state = time_integration(best_state, config, make_params(float(time)), registered_variables)
+        final_state = time_integration(best_state, config, make_params(float(time), scheme), registered_variables)
         return final_state[density_index]
 
     def logo_correlation(density):
