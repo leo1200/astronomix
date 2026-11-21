@@ -4,8 +4,8 @@ wall time of a value-and-grad of the projected-density loss with respect to the
 3 x N^3 initial velocity, for several reverse-mode settings.
 
 For each (stage rematerialisation, num_checkpoints) and each reverse mode of the flux
-(the transposed native tangent, ``native``, and, for ``--scheme weno``, the Pallas
-adjoint of the WENO flux, ``pallas``)
+(the transposed native tangent, ``native``, and the Pallas adjoint of the flux,
+``pallas``)
 the compiled memory of the gradient is read before it runs (so configurations that cannot fit are reported without
 running them), then the gradient is timed over a fraction of the loss time.
 The forward run over the full loss time counts the time steps, from which the
@@ -22,6 +22,7 @@ Usage::
 # general
 import argparse
 import os
+import sys
 from timeit import default_timer as timer
 
 # gpu selection (a single device already selected by the caller is kept)
@@ -32,6 +33,10 @@ if "," in os.environ.get("CUDA_VISIBLE_DEVICES", ","):
 
 # jax
 import jax  # noqa: E402
+
+# double precision before the first array (``--double``)
+if "--double" in sys.argv:
+    jax.config.update("jax_enable_x64", True)
 
 # field-level inference problem
 from _problem import (  # noqa: E402
@@ -111,10 +116,21 @@ def parse_arguments():
     parser.add_argument(
         "--flux-adjoints",
         type=str,
-        default=None,
+        default="native,pallas",
         help="comma-separated reverse modes of the flux: native (transposed native "
-        "tangent) and/or pallas (Pallas adjoint of the WENO flux, --scheme weno only); "
-        "default: native,pallas for weno and native for riemann",
+        "tangent) and/or pallas (Pallas adjoint of the flux); default: native,pallas",
+    )
+    parser.add_argument("--double", action="store_true", help="double precision (the background in float64)")
+    parser.add_argument(
+        "--perturb",
+        type=float,
+        default=0.0,
+        help="relative random perturbation of the initial velocity (the conditioning of the gradient)",
+    )
+    parser.add_argument(
+        "--save-gradients",
+        default=None,
+        help="directory to save every gradient to (gradient_<precision>_<setting>_<flux adjoint>.npy)",
     )
     parser.add_argument(
         "--compile-only",
@@ -129,13 +145,6 @@ def parse_arguments():
         "works around an XLA code-generation fault (CUDA_ERROR_ILLEGAL_ADDRESS)",
     )
     args = parser.parse_args()
-    if args.flux_adjoints is None:
-        args.flux_adjoints = "native,pallas" if args.scheme == "weno" else "native"
-    if args.scheme == "riemann" and "pallas" in args.flux_adjoints.split(","):
-        parser.error(
-            "the Riemann-flux scheme has no Pallas adjoint: its reverse mode is the "
-            "transposed array-form tangent (--flux-adjoints native)"
-        )
     if args.background is None:
         suffix = "" if args.scheme == "weno" else f"_{args.scheme}"
         args.background = os.path.join(args.data_directory, f"turbulence_N{args.resolution}{suffix}.npy")
@@ -173,6 +182,8 @@ def main():
     # =============== ↓ Background and loss time ↓ ================
     # -------------------------------------------------------------
     turbulence, generation_time = driven_turbulence(resolution, args.background, args.scheme)
+    if args.double:
+        turbulence = turbulence.astype(jax.numpy.float64)
     registered_variables, forward_config = finalized(
         make_config(resolution, return_snapshots=True, scheme=args.scheme)
     )
@@ -207,6 +218,10 @@ def main():
     )
 
     velocity = initial_velocity(turbulence, registered_variables)
+    if args.perturb > 0.0:
+        noise = jax.random.normal(jax.random.key(7), velocity.shape, velocity.dtype)
+        velocity = velocity * (1.0 + args.perturb * noise)
+        print(f"initial velocity perturbed by {args.perturb:g} (relative)", flush=True)
     runs = [
         (setting, flux_adjoint)
         for setting in args.settings.split(",")
@@ -267,6 +282,11 @@ def main():
             f"finite {bool(jax.numpy.all(jax.numpy.isfinite(gradient)))}",
             flush=True,
         )
+        if args.save_gradients is not None:
+            precision = "float64" if args.double else "float32"
+            perturbed = f"_p{args.perturb:g}" if args.perturb > 0.0 else ""
+            name = f"gradient_{precision}_{setting.replace(':', '_')}_{flux_adjoint}{perturbed}.npy"
+            jax.numpy.save(os.path.join(args.save_gradients, name), gradient)
         # The two reverse modes of one setting must give the same gradient.
         if setting in gradients:
             reference = gradients[setting]

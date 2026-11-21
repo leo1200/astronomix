@@ -14,8 +14,12 @@ backend with SSPRK4:
   adjoint of the ideal-MHD WENO flux.
 - ``"riemann"``: the Riemann-flux scheme (the preset ``FD_RIEMANN_IDEAL_GAS``:
   bounded HLLD flux, flux-form constrained transport) at C_cfl = 1. Reverse-mode
-  derivatives go through the transposed array-form tangent of its kernels; it
-  has no Pallas adjoint.
+  derivatives go through the transposed array-form tangent of its kernels or,
+  with ``pallas_adjoint``, through the adjoint kernels of its interface flux.
+  With ``straight_through`` (``FDSolverConfig.ad_smooth_sibling``) the values
+  stay those of the scheme and the derivative is the exact derivative of its
+  smooth sibling at the same state: the exact derivative of the scheme itself
+  does not follow finite differences of a turbulent run.
 """
 
 # general
@@ -106,6 +110,7 @@ def make_config(
     backend=PALLAS,
     pallas_adjoint=False,
     scheme=DEFAULT_SCHEME,
+    straight_through=False,
 ):
     """
     The MHD simulation configuration of the problem (not yet finalized).
@@ -118,25 +123,27 @@ def make_config(
         rematerialize_stages: Rematerialise the Runge-Kutta stages in the backward.
         return_snapshots: Return snapshot data (used to count time steps).
         backend: The backend of the primal (PALLAS or NATIVE_JAX).
-        pallas_adjoint: Differentiate the WENO flux of the reverse-mode time
-            loop with its Pallas adjoint (``BackendConfig.pallas_adjoint``)
-            instead of the transposed native tangent (``scheme = "weno"`` only).
+        pallas_adjoint: Differentiate the flux of the reverse-mode time loop
+            with its Pallas adjoint (``BackendConfig.pallas_adjoint``) instead
+            of the transposed native tangent.
         scheme: ``"weno"`` (flux splitting with positivity-preserving WENO) or
             ``"riemann"`` (the preset ``FD_RIEMANN_IDEAL_GAS``).
+        straight_through: With ``scheme="riemann"``: the straight-through
+            derivative (``FDSolverConfig.ad_smooth_sibling``): values of the
+            scheme, derivative of its smooth sibling. With ``pallas_adjoint``
+            the reverse rule of the flux is the sibling's adjoint kernels,
+            else the transposed array-form tangent of the sibling.
 
     Returns:
         The SimulationConfig.
     """
     if scheme not in SCHEMES:
         raise ValueError(f"scheme must be one of {SCHEMES}, got {scheme!r}")
-    if scheme == "riemann" and pallas_adjoint:
-        raise ValueError(
-            "the Riemann-flux scheme has no Pallas adjoint: its reverse mode is the "
-            "transposed array-form tangent (pallas_adjoint=False)"
-        )
+    if straight_through and scheme != "riemann":
+        raise ValueError("straight_through is an option of scheme='riemann'.")
     periodic = BoundarySettings1D(PERIODIC_BOUNDARY, PERIODIC_BOUNDARY)
     if scheme == "riemann":
-        solver_config = FD_RIEMANN_IDEAL_GAS
+        solver_config = FD_RIEMANN_IDEAL_GAS._replace(ad_smooth_sibling=straight_through)
     else:
         solver_config = FDSolverConfig(weno_z=True, weno_positivity_preserving=True)
     return SimulationConfig(

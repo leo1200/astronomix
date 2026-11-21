@@ -87,7 +87,7 @@ def _exposed_rhs(conserved_state, params, config, registered_variables):
             # The increment of one stage of the integrator for dt / h = 1 / h
             # (on the Pallas backend the same kernels, differentiated through
             # their array-form tangents).
-            rhs_q, _ = _riemann_flux_increment(
+            rhs_q, _, _ = _riemann_flux_increment(
                 conserved_state,
                 None,
                 1 / config.grid_spacing,

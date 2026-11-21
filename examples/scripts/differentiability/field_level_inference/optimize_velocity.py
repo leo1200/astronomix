@@ -12,12 +12,19 @@ time limit). At the end of every job the best initial state is written as
 The run ends after ``--num-steps`` Adam steps or once the best loss has fallen
 by ``--target-reduction`` below the initial one, whichever comes first.
 
-The scheme is chosen with ``--scheme`` (``_problem.py``). With ``weno`` the
-gradient differentiates the WENO flux with its Pallas adjoint
-(``--flux-adjoint pallas``, the default there) or with the transposed native-JAX
-tangent (``native``); both give the same gradient up to round-off. With
-``riemann`` the reverse mode is the transposed array-form tangent of the
-kernels (``--flux-adjoint native``, the only choice there).
+The scheme is chosen with ``--scheme`` (``_problem.py``). The gradient
+differentiates the flux with its Pallas adjoint (``--flux-adjoint pallas``, the
+default) or with the transposed native-JAX (array-form) tangent (``native``).
+Both are the same derivative and agree to round-off per step; over a whole
+single-precision run of a turbulent flow the round-off is amplified (64^3:
+the two gradients agree to about 2e-4).
+
+With ``--scheme riemann --straight-through`` the forward run is the scheme's
+and the derivative is the one of its smooth sibling at the same state
+(``FDSolverConfig.ad_smooth_sibling``), with either ``--flux-adjoint``: the
+sibling's adjoint kernels (``pallas``) or the transposed array-form tangent of
+the sibling (``native``). The option is part of the run: a run directory is
+continued with the option it was started with.
 
 The turbulent background is read from ``--background`` (or driven with the
 chosen scheme and written there if the file does not exist).
@@ -26,6 +33,8 @@ Usage::
 
     python optimize_velocity.py --scheme riemann --resolution 128 --num-steps 200 \\
         --run-directory <dir> --wall-budget 41400
+    python optimize_velocity.py --scheme riemann --straight-through --resolution 128 \\
+        --num-steps 200 --run-directory <dir> --wall-budget 41400
 """
 
 # general
@@ -96,6 +105,12 @@ def parse_arguments():
         help="finite-difference scheme: riemann (FD_RIEMANN_IDEAL_GAS, C_cfl 1) or "
         "weno (flux splitting with positivity-preserving WENO, C_cfl 0.75)",
     )
+    parser.add_argument(
+        "--straight-through",
+        action="store_true",
+        help="with --scheme riemann: values of the scheme, derivative of its smooth sibling at the same state "
+        "(FDSolverConfig.ad_smooth_sibling)",
+    )
     parser.add_argument("--num-steps", type=int, default=200, help="total Adam steps of the run")
     parser.add_argument("--learning-rate", type=float, default=3e-3)
     parser.add_argument("--num-checkpoints", type=int, default=16)
@@ -109,9 +124,8 @@ def parse_arguments():
     parser.add_argument(
         "--flux-adjoint",
         choices=["pallas", "native"],
-        default=None,
-        help="reverse mode of the flux: the Pallas adjoint (weno only, the default there) "
-        "or the transposed native tangent (the only choice and the default with riemann)",
+        default="pallas",
+        help="reverse mode of the flux: the Pallas adjoint (the default) or the transposed native tangent",
     )
     parser.add_argument(
         "--background",
@@ -154,10 +168,8 @@ def parse_arguments():
         "<data>/adam_N<resolution>_riemann with riemann)",
     )
     args = parser.parse_args()
-    if args.flux_adjoint is None:
-        args.flux_adjoint = "pallas" if args.scheme == "weno" else "native"
-    if args.scheme == "riemann" and args.flux_adjoint == "pallas":
-        parser.error("--flux-adjoint pallas needs --scheme weno (the Riemann-flux scheme has no Pallas adjoint)")
+    if args.straight_through and args.scheme != "riemann":
+        parser.error("--straight-through is an option of --scheme riemann")
     return args
 
 
@@ -202,6 +214,7 @@ def main():
         backend=PALLAS if args.backend == "pallas" else NATIVE_JAX,
         pallas_adjoint=args.flux_adjoint == "pallas",
         scheme=args.scheme,
+        straight_through=args.straight_through,
     ))
     velocity_rms = rms_velocity(turbulence, registered_variables)
     t_end = 0.5 / velocity_rms
@@ -210,7 +223,8 @@ def main():
     compiler_options = None if args.multi_output_fusion else {"xla_disable_hlo_passes": "multi_output_fusion"}
     value_and_gradient = jax.jit(jax.value_and_grad(loss), compiler_options=compiler_options)
     print(
-        f"N = {resolution}, scheme {args.scheme}: v_rms = {velocity_rms:.4f} v_0, t_end = {t_end:.4f} t_0 "
+        f"N = {resolution}, scheme {args.scheme}{' (straight-through derivative)' if args.straight_through else ''}: "
+        f"v_rms = {velocity_rms:.4f} v_0, t_end = {t_end:.4f} t_0 "
         f"(turbulence {background} generated in {generation_time:.0f} s)",
         flush=True,
     )
@@ -223,6 +237,13 @@ def main():
     # -------------------------------------------------------------
     if os.path.exists(progress_path):
         stored = np.load(progress_path)
+        # a run is continued with the derivative it was started with (runs before the option: the exact one)
+        stored_rule = bool(stored["straight_through"]) if "straight_through" in stored else False
+        if stored_rule != args.straight_through:
+            raise SystemExit(
+                f"{progress_path} was written with straight_through = {stored_rule}; this call has "
+                f"{args.straight_through}. Continue with the same option or choose another --run-directory."
+            )
         velocity = jnp.asarray(stored["velocity"])
         first_moment = jnp.asarray(stored["first_moment"])
         second_moment = jnp.asarray(stored["second_moment"])
@@ -283,6 +304,7 @@ def main():
             "best_velocity": best_velocity,
             "best_loss": best_loss,
             "history": np.array(history),
+            "straight_through": args.straight_through,
         })
         print(
             f"step {step:4d}: loss {value:.4e}  (best {best_loss:.4e})  "
@@ -323,6 +345,7 @@ def main():
             "rematerialize_stages": args.rematerialize_stages,
             "backend": args.backend,
             "flux_adjoint": args.flux_adjoint,
+            "straight_through": args.straight_through,
             "target_reduction": args.target_reduction,
             "adam_steps": len(history),
             "initial_loss": history[0][1] if history else None,

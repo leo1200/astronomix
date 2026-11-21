@@ -18,6 +18,9 @@ consumers read: the shard widened along every split axis by
                                  4 (field 4 + 3 = 7 faces), the cold speed 3
     transverse compression    6  the array form on the rebuilt state (one
                                  roll: valid 5 cells out, read 3)
+    velocity falls            6  the array form on the rebuilt state (one
+                                 roll: valid 5 cells out, read 4); with the
+                                 ramped correction weight only
     flux F_H along axis a     2  along a only: the guard reads the faces
                                  i - 1/2 ... i + 3/2
     guarded flux along a      1  along a only: the divergence reads the
@@ -30,7 +33,9 @@ consumers read: the shard widened along every split axis by
 
 so the halo of the MHD form is ``MHD_HALO`` = 7 cells (4 for the fluid chain,
 3 for the face-to-centre interpolation), of the hydrodynamic form
-``HYDRO_HALO`` = 4. A kernel writes its whole region even where its own
+``HYDRO_HALO`` = 4, with the ramped correction weight ``HYDRO_HALO_RAMP`` = 5
+(the velocity falls read 4 cells out, one more for their roll). A kernel
+writes its whole region even where its own
 stencil reaches past the padding (its modular indexing then reads the other
 side of the padded array); those cells are never read.
 
@@ -38,14 +43,16 @@ The kernels are the ones of a single device, with the same arithmetic per cell,
 and the maximum signal speeds of the guard are the maxima over all shards (one
 all-reduce per stage for the three axes), so a stage gives on a mesh what it
 gives on one device. The derivative of a stage is taken through the array
-form (``_ssprk._riemann_flux_rhs_on_padded_shards``).
+form (``_ssprk._riemann_flux_rhs_on_padded_shards``); the reverse mode with
+``BackendConfig.pallas_adjoint`` runs the stage of single axes instead, whose
+flux kernels carry their adjoint kernels (``_riemann_flux.interface_flux``).
 """
 
 # jax
 import jax.numpy as jnp
 
 # astronomix constants
-from astronomix.option_classes.simulation_config import GHOST_CELLS, IDEAL_GAS, RIEMANN_FLUX
+from astronomix.option_classes.simulation_config import BACKWARDS, GHOST_CELLS, IDEAL_GAS, RIEMANN_FLUX
 
 # astronomix containers
 from astronomix.option_classes.simulation_config import SimulationConfig
@@ -55,7 +62,9 @@ from astronomix.variable_registry.registered_variables import RegisteredVariable
 # astronomix functions
 from astronomix._finite_difference._interface_fluxes._riemann_flux import (
     maximum_signal_speed,
+    reads_velocity_fall,
     transverse_compression,
+    velocity_fall,
 )
 from astronomix._finite_difference._interface_fluxes._riemann_flux_pallas import (
     _guard_pallas_local,
@@ -88,6 +97,7 @@ from astronomix._pallas_helpers import (
 #: The halo of the stage state per side of a split axis (module docstring).
 MHD_HALO = 7
 HYDRO_HALO = 4
+HYDRO_HALO_RAMP = 5
 
 #: The margins of the regions the steps write (module docstring).
 REBUILT_STATE_MARGIN = 6
@@ -99,7 +109,9 @@ EMF_MARGIN = 3
 
 def _stage_halo(config: SimulationConfig) -> int:
     """The halo of the stage state of the form of ``config``."""
-    return MHD_HALO if config.mhd else HYDRO_HALO
+    if config.mhd:
+        return MHD_HALO
+    return HYDRO_HALO_RAMP if reads_velocity_fall(config) else HYDRO_HALO
 
 
 def _region(shard_shape, split_axes, margin: int, axes=None) -> tuple:
@@ -125,9 +137,15 @@ def padded_stage_supported(conserved_state, config: SimulationConfig) -> bool:
     active Pallas mesh splits a spatial axis of the 3D state, the kernels of
     the scheme run (MHD: also the constrained-transport kernels), the
     boundaries are periodic, every split axis holds at least the halo per
-    shard, and the block shape tiles every region of the stage.
+    shard, and the block shape tiles every region of the stage. Not in the
+    reverse mode with ``pallas_adjoint`` (module docstring), and not with the
+    smooth limiters (the stage forms no limiter sensors).
     """
     if config.solver_config.scheme != RIEMANN_FLUX or config.dimensionality != 3 or conserved_state.ndim != 4:
+        return False
+    if config.solver_config.smooth_limiters:
+        return False
+    if config.differentiation_mode == BACKWARDS and config.backend_config.pallas_adjoint:
         return False
     if config.boundary_handling == GHOST_CELLS or not _riemann_flux_pallas_supported(conserved_state, config):
         return False
@@ -278,8 +296,9 @@ def _stage_on_padded_shard(
         )
         state_margin = REBUILT_STATE_MARGIN
 
-    # 2. transverse compression and the maximum signal speeds (one all-reduce for the three axes)
+    # 2. transverse compression, velocity falls and the maximum signal speeds (one all-reduce for the three axes)
     compression = transverse_compression(state, params, config, registered_variables)
+    falls = velocity_fall(state, params, config, registered_variables) if reads_velocity_fall(config) else None
     state_of_shard = shard_cells(state, state_margin)
     largest_speeds = global_maximum(
         jnp.stack(
@@ -338,7 +357,8 @@ def _stage_on_padded_shard(
     increment, density_fluxes = None, []
     for axis in range(3):
         reference_step = _floored_ratio(1.0, largest_speeds[axis])
-        fields = (compression[axis][None],)
+        # the fields of ``_riemann_flux_pallas._auxiliary_names``
+        fields = (compression[axis][None],) + (() if falls is None else (falls[axis][None],))
         if padded_fields is not None:
             fields = (padded_fields[axis],) + fields
         flux_high = on_region(

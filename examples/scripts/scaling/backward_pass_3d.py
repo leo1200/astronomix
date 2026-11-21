@@ -13,7 +13,9 @@ flux-splitting scheme it replaced (``--scheme weno_z``). It prints the forward
 runtime on the native-JAX and on the Pallas backend and, for the Pallas backend
 with 10 binomial checkpoints, the runtime and the compiled memory of the
 gradient of J = 1/2 sum(rho_P^2 + |v|^2) dV with respect to the initial
-perturbations.
+perturbations. ``--pallas-adjoint`` differentiates the flux with its Pallas
+adjoint kernels (``BackendConfig.pallas_adjoint``) instead of the transposed
+native tangent, ``--double`` runs in double precision.
 
     sbatch --export=ALL,RUN_DIR=examples/scripts/scaling \\
         pytests/runners/gpu1.sh python backward_pass_3d.py
@@ -22,11 +24,16 @@ perturbations.
 # general
 import argparse
 import json
+import sys
 from timeit import default_timer as timer
 
 # jax
 import jax
 import jax.numpy as jnp
+
+# double precision before the first array (``--double``)
+if "--double" in sys.argv:
+    jax.config.update("jax_enable_x64", True)
 
 # astronomix constants
 from astronomix import (
@@ -81,14 +88,14 @@ def configuration(arguments, backend, differentiation_mode, num_checkpoints=1):
         box_size=BOX_LENGTH,
         num_cells=arguments.resolution,
         boundary_settings=BoundarySettings(x=periodic, y=periodic, z=periodic),
-        backend_config=BackendConfig(backend=backend),
+        backend_config=BackendConfig(backend=backend, pallas_adjoint=arguments.pallas_adjoint),
         differentiation_mode=differentiation_mode,
         num_checkpoints=num_checkpoints,
         # The stages of a step are recomputed in the backward pass instead of stored.
         rematerialize_stages=arguments.rematerialize_stages,
         progress_bar=False,
     )
-    params = SimulationParams(C_cfl=arguments.cfl, t_end=END_TIME, gamma=GAMMA)
+    params = SimulationParams(C_cfl=arguments.cfl, t_end=arguments.end_time, gamma=GAMMA)
     return config, params
 
 
@@ -138,9 +145,14 @@ def main():
     parser.add_argument("--cfl", type=float, default=0.4, help="CFL number (the Riemann-flux preset runs at up to 1.0)")
     parser.add_argument("--resolution", type=int, default=64)
     parser.add_argument("--checkpoints", type=int, default=10)
+    parser.add_argument("--end-time", type=float, default=END_TIME,
+                        help="a shorter run for the larger grids (the cost per step is what is compared)")
     parser.add_argument("--amplitude", type=float, default=1.0e-3)
     parser.add_argument("--rematerialize-stages", action="store_true",
                         help="recompute the stages of a step in the backward pass instead of storing them")
+    parser.add_argument("--pallas-adjoint", action="store_true",
+                        help="differentiate the flux with its Pallas adjoint kernels")
+    parser.add_argument("--double", action="store_true", help="double precision")
     parser.add_argument("--skip-gradient", action="store_true")
     parser.add_argument("--output", default=None, help="append the results as one JSON line to this file")
     arguments = parser.parse_args()
@@ -162,7 +174,14 @@ def main():
         state = initial_state(density, velocity, config, registered_variables, helper_data)
         config = finalize_config(config, state.shape)
         forward = jax.jit(lambda state: time_integration(state, config, params, registered_variables))
-        steps = int(forward(state).num_iterations)
+        try:
+            steps = int(forward(state).num_iterations)
+        except ValueError:
+            # the array form in float64 on a GPU compiles with XLA options that JAX refuses in a nested jit
+            def forward(state):
+                return time_integration(state, config, params, registered_variables)
+
+            steps = int(forward(state).num_iterations)
         runtime, _ = timed(forward, (state,))
         record["steps"] = steps
         record[f"forward_s_{name.replace(' ', '_')}"] = runtime
@@ -217,7 +236,8 @@ def main():
         record.update(gradient_s=runtime, gradient_compile_s=compile_time, gradient_memory_GB=total_bytes / 1e9,
                       gradient_norm=gradient_norm)
         print(
-            f"gradient, Pallas forward / native tangent, {arguments.checkpoints} checkpoints: "
+            f"gradient, Pallas forward / {'Pallas adjoint' if arguments.pallas_adjoint else 'native tangent'}, "
+            f"{arguments.checkpoints} checkpoints: "
             f"{runtime:.2f} s, compiled memory {total_bytes / 1e9:.2f} GB, |dJ/drho| = {gradient_norm:.6e}",
             flush=True,
         )
