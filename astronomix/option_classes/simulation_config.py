@@ -734,9 +734,9 @@ class FDSolverConfig(NamedTuple):
     #: that the faces next to a marked one are marked as well. With it
     #: (a) the epsilon of the WENO5-Z weights of the face values, relative to
     #: the largest squared value of the stencil, is
-    #: ``exp((1 - sigma) ln 1e-6 + sigma ln 1e-3)``: the default 1e-6 at
-    #: marked faces, 1e-3 in smooth flow (weights near the linear ones below a
-    #: variation of about three per cent); (b) every MP bound is weighted,
+    #: ``exp((1 - sigma) ln 1e-6 + sigma ln 1e-2)``: the default 1e-6 at
+    #: marked faces, 1e-2 in smooth flow (weights near the linear ones below a
+    #: variation of about ten per cent); (b) every MP bound is weighted,
     #: ``u + (1 - sigma) (MP(u) - u)``; (c) the relative epsilon of the WENO7-Z
     #: edge weights of the constrained transport is
     #: ``exp((1 - sigma) ln 1e-6 + sigma ln 1e-2)``, sigma over the eight

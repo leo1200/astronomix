@@ -369,22 +369,22 @@ def test_weighted_bound_at_the_ends_of_the_sensor():
 
 def test_epsilon_at_the_ends_of_the_sensor():
     """
-    exp((1 - sigma) ln(sharp) + sigma ln(smooth)) at sigma = 0, 1/2, 1. Face values: 1e-6 at a marked face, 1e-3
-    in smooth flow; edge values of the constrained transport: 1e-6 and 1e-2.
+    exp((1 - sigma) ln(sharp) + sigma ln(smooth)) at sigma = 0, 1/2, 1. Face values and edge values of the
+    constrained transport: 1e-6 at a marked face, 1e-2 in smooth flow.
     """
     sigma = jnp.asarray([0.0, 0.5, 1.0])
-    assert (_riemann_flux.WENO_EPSILON_RELATIVE, _riemann_flux.WENO_EPSILON_RELATIVE_SMOOTH) == (1e-6, 1e-3)
+    assert (_riemann_flux.WENO_EPSILON_RELATIVE, _riemann_flux.WENO_EPSILON_RELATIVE_SMOOTH) == (1e-6, 1e-2)
     assert (_flux_form_ct.CT_WENO_EPSILON_RELATIVE, _flux_form_ct.CT_WENO_EPSILON_RELATIVE_SMOOTH) == (1e-6, 1e-2)
-    face = _flux_form_ct._sensor_weighted_epsilon(sigma, 1e-6, 1e-3)
+    face = _flux_form_ct._sensor_weighted_epsilon(sigma, 1e-6, 1e-2)
     edge = _flux_form_ct._sensor_weighted_epsilon(sigma, 1e-6, 1e-2)
-    np.testing.assert_allclose(face, [1e-6, 10.0**-4.5, 1e-3], rtol=1e-13)
+    np.testing.assert_allclose(face, [1e-6, 1e-4, 1e-2], rtol=1e-13)
     np.testing.assert_allclose(edge, [1e-6, 1e-4, 1e-2], rtol=1e-13)
 
 
 def test_limiters_of_a_sweep_follow_the_sensor():
     """
     ``_limiters`` of the collision: with the option the relative epsilon of the face values is 1e-6 at the marked
-    faces (5 + 1/2 .. 17 + 1/2) and 1e-3 at the others, and the weight of the bound is the sensor; without the
+    faces (5 + 1/2 .. 17 + 1/2) and 1e-2 at the others, and the weight of the bound is the sensor; without the
     option the constant 1e-6 and the bound itself.
     """
     _, state, _, registered_variables, params, config = _problem(True)
@@ -396,7 +396,7 @@ def test_limiters_of_a_sweep_follow_the_sensor():
     assert _zero_on(np.asarray(limiters.sigma), range(5, 18))
     marked = np.asarray(limiters.sigma) == 0.0
     np.testing.assert_allclose(np.asarray(limiters.relative_epsilon)[marked], 1e-6, rtol=1e-13)
-    np.testing.assert_allclose(np.asarray(limiters.relative_epsilon)[~marked], 1e-3, rtol=1e-13)
+    np.testing.assert_allclose(np.asarray(limiters.relative_epsilon)[~marked], 1e-2, rtol=1e-13)
     default = _riemann_flux._limiters(jnp.asarray(density), fall, setup._replace(smooth_limiters=False))
     assert default == _riemann_flux.Limiters(1e-6, None)
 
@@ -409,7 +409,7 @@ def test_face_values_with_the_limiters_of_the_option():
     key_cells, key_sigma = jax.random.split(jax.random.key(6))
     cells = list(jax.random.normal(key_cells, (6, 200)))
     sigma = jax.random.uniform(key_sigma, (200,))
-    relative_epsilon = _flux_form_ct._sensor_weighted_epsilon(sigma, 1e-6, 1e-3)
+    relative_epsilon = _flux_form_ct._sensor_weighted_epsilon(sigma, 1e-6, 1e-2)
     left, right = _riemann_flux._weno5z_face_values(cells, _riemann_flux.Limiters(relative_epsilon, sigma), False)
     epsilon = relative_epsilon * functools.reduce(jnp.maximum, [cell * cell for cell in cells]) + 1e-30
     u_L = _flux_form_ct._weno5z_point_interpolation(*cells[:5], epsilon)

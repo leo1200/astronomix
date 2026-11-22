@@ -118,7 +118,7 @@ from astronomix._finite_difference._ratio_rules import _floored_ratio, _ratio
 # The constants of ``_riemann_flux.py``. They are repeated here because that
 # module imports this one at its bottom (the pattern of the package).
 WENO_EPSILON_RELATIVE = 1e-6
-WENO_EPSILON_RELATIVE_SMOOTH = 1e-3
+WENO_EPSILON_RELATIVE_SMOOTH = 1e-2
 EPSILON_FLOOR = 1e-30
 MP_DERIVATIVE_TOLERANCE = 64.0
 BASIS_BLEND = 0.05
@@ -840,7 +840,7 @@ def _limiters(sigma, setup: KernelSetup) -> Limiters:
     the default ones, or with the smooth limiters and the shock sensor
     ``sigma`` of the face
 
-        epsilon_rel = exp((1 - sigma) ln(1e-6) + sigma ln(1e-3))
+        epsilon_rel = exp((1 - sigma) ln(1e-6) + sigma ln(1e-2))
 
     and the MP bounds weighted by sigma.
     """

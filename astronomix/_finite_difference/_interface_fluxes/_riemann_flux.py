@@ -132,8 +132,10 @@ EPSILON_FLOOR = 1e-30
 # the relative epsilon in smooth flow with ``FDSolverConfig.smooth_limiters``
 # (where the shock sensor is one; ``WENO_EPSILON_RELATIVE`` where it is zero):
 # the weights are near the linear ones where the stencil varies by less than
-# about three per cent of its largest value
-WENO_EPSILON_RELATIVE_SMOOTH = 1e-3
+# about ten per cent of its largest value. With 1e-3 the transposed tangent of
+# the scheme grew without bound on states of a 128^3 inverse problem (a
+# gradient 10^3 times too large); with 1e-2 it stays bounded there.
+WENO_EPSILON_RELATIVE_SMOOTH = 1e-2
 
 # the derivative of the MP bound keeps the interpolated value within this many
 # rounding units of the precision (squared, relative) of the kept interval
@@ -1394,7 +1396,7 @@ def _limiters(rho: FIELD_TYPE, fall: FIELD_TYPE, setup: SchemeSetup) -> Limiters
     itself. With ``setup.smooth_limiters`` both follow the shock sensor sigma
     of the faces (``_limiter_sensor``, formed once per sweep):
 
-        epsilon_rel = exp((1 - sigma) ln(1e-6) + sigma ln(1e-3)),
+        epsilon_rel = exp((1 - sigma) ln(1e-6) + sigma ln(1e-2)),
         u <- u + (1 - sigma) (MP(u) - u)        for every MP bound,
 
     the weights and the bound of the default scheme where sigma = 0, nearly
