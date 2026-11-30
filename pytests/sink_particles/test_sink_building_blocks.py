@@ -2,7 +2,8 @@
 The building blocks of the smooth sink formation and accretion
 (``_sink_particle_smoothing.py``): each is exact outside its band, reduces to
 its hard branch as its width goes to 0, and has finite derivatives where a
-distance or a volume is 0.
+distance or a volume is 0. The safe division has exact, finite derivatives
+also where the square of its denominator underflows.
 """
 
 # numerics
@@ -24,6 +25,7 @@ from astronomix._modules._sink_particles._sink_particle_smoothing import (
     _cell_weights,
     _point_mass_potential,
     _radial_weight,
+    _safe_divide,
     _smooth_step,
     _soft_maximum,
     _soft_minimum,
@@ -38,6 +40,12 @@ pytestmark = pytest.mark.x64
 #: A width small enough that a smooth block equals its hard branch at every
 #: test point farther than 1e-3 from the threshold.
 SMALL_WIDTH = 1e-6
+
+#: A numerator and a denominator so small that the square of the
+#: denominator underflows in float64, as for the mass of a seed born at an
+#: activation of 10⁻¹³ that takes a share e^(−β η) of its gas.
+TINY_NUMERATOR = 2e-185
+TINY_DENOMINATOR = 1e-185
 
 #: The index of the containing cell, offset (0, 0, 0), among the 27 cells.
 CONTAINING_CELL = int(np.flatnonzero(np.all(_tsc_offsets() == 0, axis=-1))[0])
@@ -289,6 +297,47 @@ def test_radial_weight_has_finite_gradient_at_zero_distance(width):
 
 # -------------------------------------------------------------
 # ====================== ↑ Radial weight ↑ ====================
+# -------------------------------------------------------------
+
+# -------------------------------------------------------------
+# ====================== ↓ Safe division ↓ ====================
+# -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("differentiate", [jax.jacrev, jax.jacfwd], ids=["reverse", "forward"])
+def test_safe_divide_has_exact_derivatives_at_tiny_denominators(differentiate):
+    """The derivatives of n / d with respect to n and d are 1 / d and
+    −n / d², finite and exact where d² underflows.
+
+    Args:
+        differentiate: The differentiation mode.
+    """
+    derivatives = differentiate(_safe_divide, argnums=(0, 1))(
+        jnp.asarray(TINY_NUMERATOR), jnp.asarray(TINY_DENOMINATOR)
+    )
+    expected = (1.0 / TINY_DENOMINATOR, -(TINY_NUMERATOR / TINY_DENOMINATOR) / TINY_DENOMINATOR)
+    np.testing.assert_allclose(
+        [float(derivative) for derivative in derivatives],
+        expected,
+        rtol=1e-12,
+        err_msg="the derivatives of the safe division at a tiny denominator are not 1 / d and −n / d²",
+    )
+
+
+def test_safe_divide_is_zero_with_zero_derivatives_at_zero_denominator():
+    """Where the denominator is 0, the quotient and both its derivatives are 0."""
+    value = _safe_divide(jnp.asarray(1.0), jnp.asarray(0.0))
+    derivatives = jax.grad(_safe_divide, argnums=(0, 1))(jnp.asarray(1.0), jnp.asarray(0.0))
+    assert float(value) == 0.0, f"the quotient at a zero denominator is {float(value)}, not 0"
+    np.testing.assert_array_equal(
+        [float(derivative) for derivative in derivatives],
+        0.0,
+        err_msg="the derivatives of the safe division at a zero denominator are not 0",
+    )
+
+
+# -------------------------------------------------------------
+# ====================== ↑ Safe division ↑ ====================
 # -------------------------------------------------------------
 
 # -------------------------------------------------------------

@@ -177,10 +177,16 @@ def _radial_weight(
     return _smooth_step(accretion_radius - distance, width)
 
 
+@jax.custom_jvp
 def _safe_divide(numerator: jax.Array, denominator: jax.Array) -> jax.Array:
     """
     numerator / denominator for a denominator ≥ 0, and 0 where the
-    denominator is 0, with a finite derivative there as well.
+    denominator is 0, with a derivative of 0 there.
+
+    The derivative is (dn − q dd) / d with q = n / d, which never squares the
+    denominator: a denominator whose square underflows, such as the mass of
+    a seed that takes a share e^(−β η) of its gas, still has an exact,
+    finite derivative.
 
     Args:
         numerator: The numerator.
@@ -195,6 +201,14 @@ def _safe_divide(numerator: jax.Array, denominator: jax.Array) -> jax.Array:
         numerator / jnp.where(is_positive, denominator, 1.0),
         0.0,
     )
+
+
+@_safe_divide.defjvp
+def _safe_divide_jvp(primals, tangents):
+    numerator, denominator = primals
+    numerator_tangent, denominator_tangent = tangents
+    quotient = _safe_divide(numerator, denominator)
+    return quotient, _safe_divide(numerator_tangent - quotient * denominator_tangent, denominator)
 
 
 def _cell_weights(
