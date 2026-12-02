@@ -40,7 +40,14 @@ from astronomix.analysis_helpers.sharded_spectra import (
     shell_sum,
     squared_magnitude,
 )
-from astronomix.parallel.distributed_fft import FIELD_SPEC, check_decomposition, fft_block, ifft_block, spectral_mesh
+from astronomix.parallel.distributed_fft import (
+    FIELD_SPEC,
+    check_decomposition,
+    fft_block,
+    ifft_block,
+    map_blocks,
+    spectral_mesh,
+)
 
 
 # -------------------------------------------------------------
@@ -485,8 +492,8 @@ def _after(done, values):
     return jax.lax.optimization_barrier((done, values))[1]
 
 
-def _mesh_spectra_block(rho, vx, vy, vz, bx, by, bz, pressure, psi, sound_speed, grid_spacing, num_cells,
-                        transfer, deconvolve_cell_average):
+def _mesh_spectra_block(rho, vx, vy, vz, bx, by, bz, pressure, psi, communicate, *, sound_speed, grid_spacing,
+                        num_cells, transfer, deconvolve_cell_average):
     """The shell sums of :func:`mesh_snapshot_spectra` from the local blocks of the fields (inside the shard_map).
 
     Stages one after the other (the magnetic field, its transfer one component at a time, each velocity component,
@@ -503,8 +510,14 @@ def _mesh_spectra_block(rho, vx, vy, vz, bx, by, bz, pressure, psi, sound_speed,
         cell_average_squared = jnp.maximum((cell_average[0] * cell_average[1] * cell_average[2]) ** 2, 1e-6)
     sums = {}
 
+    def forward(field):
+        return fft_block(field, communicate)
+
+    def inverse(spectrum):
+        return ifft_block(spectrum, communicate)
+
     def add(name, per_mode, shell_index=shells, count=num_shells):
-        total = shell_sum(per_mode, shell_index, count)
+        total = shell_sum(per_mode, shell_index, count, communicate)
         sums[name] = sums[name] + total if name in sums else total
 
     def add_energy(name, spectra, angular):
@@ -525,10 +538,10 @@ def _mesh_spectra_block(rho, vx, vy, vz, bx, by, bz, pressure, psi, sound_speed,
     # The magnetic field: E_mag, T_psi, and the current j = curl B for T_mag and the Lorentz force, with the identity
     # Re(conj(F[B]) . F[curl(v x B)]) = Re(conj(F[v x B]) . F[curl B]) at every mode.
     _, _, magnetic = fields_after(sums)
-    magnetic_hat = [fft_block(c) for c in magnetic]
+    magnetic_hat = [forward(c) for c in magnetic]
     add_energy("E_mag", magnetic_hat, angular=True)
     if psi is not None:
-        psi_hat = fft_block(psi)
+        psi_hat = forward(psi)
         add("T_psi", -sum(jnp.real(jnp.conj(b) * (1j * k_i * psi_hat)) for b, k_i in zip(magnetic_hat, k))
             / normalisation)
     if transfer:
@@ -536,34 +549,34 @@ def _mesh_spectra_block(rho, vx, vy, vz, bx, by, bz, pressure, psi, sound_speed,
         for component in range(3):
             _, velocity, magnetic = fields_after((sums, current))
             current_hat = 1j * _cross(k, magnetic_hat)[component]
-            electric_hat = fft_block(_cross(velocity, magnetic)[component])
+            electric_hat = forward(_cross(velocity, magnetic)[component])
             add("T_mag", jnp.real(jnp.conj(electric_hat) * current_hat) / normalisation)
-            current.append(ifft_block(current_hat))
+            current.append(inverse(current_hat))
         density, _, _ = fields_after((sums, current))
-        potential_hat = fft_block(jnp.log(density) if pressure is None else pressure)
+        potential_hat = forward(jnp.log(density) if pressure is None else pressure)
 
     # Each velocity component: E_v and T_v = Re(conj(F[v]) . F[a]) with a = -(v . grad) v - grad p / rho + j x B / rho.
     for component in range(3):
         density, velocity, magnetic = fields_after(sums)
-        velocity_hat = fft_block(velocity[component])
+        velocity_hat = forward(velocity[component])
         add_energy("E_v", [velocity_hat], angular=False)
         if not transfer:
             continue
-        gradient = [ifft_block(1j * k_i * velocity_hat) for k_i in k]
+        gradient = [inverse(1j * k_i * velocity_hat) for k_i in k]
         advection = -(velocity[0] * gradient[0] + velocity[1] * gradient[1] + velocity[2] * gradient[2])
-        pressure_gradient = ifft_block(1j * k[component] * potential_hat)
+        pressure_gradient = inverse(1j * k[component] * potential_hat)
         if pressure is None:  # isothermal: grad p / rho = a^2 grad(ln rho)
             pressure_force = sound_speed**2 * pressure_gradient
         else:
             pressure_force = pressure_gradient / density
         lorentz = _cross(current, magnetic)[component] / density
         acceleration = advection - pressure_force + lorentz
-        add("T_v", jnp.real(jnp.conj(velocity_hat) * fft_block(acceleration)) / normalisation)
+        add("T_v", jnp.real(jnp.conj(velocity_hat) * forward(acceleration)) / normalisation)
 
     # Each component of sqrt(rho) v: E_kin.
     for component in range(3):
         density, velocity, _ = fields_after(sums)
-        add_energy("E_kin", [fft_block(jnp.sqrt(density) * velocity[component])], angular=True)
+        add_energy("E_kin", [forward(jnp.sqrt(density) * velocity[component])], angular=True)
 
     names = ["E_v", "E_kin", "E_mag"] + (["T_v", "T_mag"] if transfer else []) + (["T_psi"] if psi is not None else [])
     rows = jnp.stack([sums[name] for name in names])
@@ -574,7 +587,7 @@ def _mesh_spectra_block(rho, vx, vy, vz, bx, by, bz, pressure, psi, sound_speed,
 
 
 def mesh_snapshot_spectra(rho, vx, vy, vz, bx, by, bz, sound_speed, grid_spacing, mesh=None, transfer=True,
-                          pressure=None, psi=None, deconvolve_cell_average=False):
+                          pressure=None, psi=None, deconvolve_cell_average=False, communicate=True):
     """The spectra of :func:`snapshot_spectra` for fields split over a device mesh, in one pass.
 
     Equal to the single-device reduction to float32 rounding: the rows of
@@ -598,6 +611,12 @@ def mesh_snapshot_spectra(rho, vx, vy, vz, bx, by, bz, sound_speed, grid_spacing
         pressure: The pressure of an ideal-gas run (``None``: isothermal).
         psi: The GLM cleaning scalar of a GLM run (``None``: no T_psi row).
         deconvolve_cell_average: Also the deconvolved E_v, E_kin, E_mag.
+        communicate: True, or a traced boolean. With several GPUs per process,
+            call the compiled reduction once with False (no collective; the
+            result is not the spectra) before its first call with True: that
+            call creates the cuFFT plans, which can deadlock the processes when
+            created while an exchange is in flight
+            (``astronomix.parallel.distributed_fft``).
 
     Returns:
         A :class:`MeshSpectra`; its arrays are replicated over the mesh.
@@ -607,9 +626,8 @@ def mesh_snapshot_spectra(rho, vx, vy, vz, bx, by, bz, sound_speed, grid_spacing
     check_decomposition(num_cells, mesh)
     block = partial(_mesh_spectra_block, sound_speed=sound_speed, grid_spacing=grid_spacing, num_cells=num_cells,
                     transfer=transfer, deconvolve_cell_average=deconvolve_cell_average)
-    rows, deconvolved, angular = jax.shard_map(
-        block, mesh=mesh, in_specs=(FIELD_SPEC,) * 9, out_specs=PartitionSpec()
-    )(rho, vx, vy, vz, bx, by, bz, pressure, psi)
+    rows, deconvolved, angular = map_blocks(block, mesh, (FIELD_SPEC,) * 9, PartitionSpec(), communicate)(
+        rho, vx, vy, vz, bx, by, bz, pressure, psi)
     return MeshSpectra(rows, deconvolved, angular, shell_centres(num_cells, ANGULAR_SHELLS))
 # -------------------------------------------------------------
 # ============== ↑ The reduction on a device mesh ↑ ============

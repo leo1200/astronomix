@@ -25,19 +25,16 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec
 
-try:  # the stable alias (newer jax)
-    from jax import shard_map as _shard_map
-except ImportError:  # pragma: no cover - older jax
-    from jax.experimental.shard_map import shard_map as _shard_map
-
 # astronomix functions
 from astronomix.parallel.distributed_fft import (
     FIELD_SPEC,
     X_NAME,
     Y_NAME,
     check_decomposition,
+    communicated,
     fft_block,
     local_part,
+    map_blocks,
     spectral_mesh,
 )
 
@@ -103,7 +100,7 @@ def shell_centres(num_cells, binning):
     return centres if binning == INTEGER_SHELLS else centres + 0.5
 
 
-def shell_sum(values, shells, num_shells):
+def shell_sum(values, shells, num_shells, communicate=True):
     """
     The sum of a per-mode quantity over every shell and over the whole mesh, inside a ``shard_map``.
 
@@ -111,12 +108,13 @@ def shell_sum(values, shells, num_shells):
         values: The per-mode quantity on the local spectral block.
         shells: Its shells (:func:`local_shells`); shells from ``num_shells`` on are dropped.
         num_shells: The number of shells.
+        communicate: True, or a traced boolean: with False the local sums (``astronomix.parallel.distributed_fft``).
 
     Returns:
         The shell sums, the same on every device.
     """
     local = jnp.zeros(num_shells, values.dtype).at[shells].add(values, mode="drop")
-    return jax.lax.psum(local, (X_NAME, Y_NAME))
+    return communicated(lambda sums: jax.lax.psum(sums, (X_NAME, Y_NAME)), lambda sums: sums, local, communicate)
 
 
 def squared_magnitude(spectrum):
@@ -124,7 +122,7 @@ def squared_magnitude(spectrum):
     return jnp.real(spectrum) ** 2 + jnp.imag(spectrum) ** 2
 
 
-def sharded_energy_spectrum(fx, fy, fz, mesh=None, energy_coeff=0.5, binning=ANGULAR_SHELLS):
+def sharded_energy_spectrum(fx, fy, fz, mesh=None, energy_coeff=0.5, binning=ANGULAR_SHELLS, communicate=True):
     """
     The shell-summed energy spectrum ``c |f|^2`` of a 3D vector field on a device mesh, normalised so that the sum
     over the shells is ``mean(c |f|^2)`` (the convention of ``energy_spectrum.vector_field_energy_spectrum``).
@@ -136,6 +134,7 @@ def sharded_energy_spectrum(fx, fy, fz, mesh=None, energy_coeff=0.5, binning=ANG
         mesh: The state mesh, shape (1, px, py, 1); ``None`` for one device.
         energy_coeff: The coefficient ``c``.
         binning: ``ANGULAR_SHELLS`` (``energy_spectrum.PHYSICAL_BINNING``) or ``INTEGER_SHELLS``.
+        communicate: True, or a traced boolean (``astronomix.parallel.distributed_fft``).
 
     Returns:
         ``(shell_centres, E)``.
@@ -145,10 +144,10 @@ def sharded_energy_spectrum(fx, fy, fz, mesh=None, energy_coeff=0.5, binning=ANG
     check_decomposition(num_cells, mesh)
     normalisation = float(math.prod(num_cells)) ** 2
 
-    def spectrum_block(*components):
+    def spectrum_block(fx, fy, fz, flag):
         shells, num_shells = local_shells(num_cells, binning)
-        energy = energy_coeff * sum(squared_magnitude(fft_block(component)) for component in components)
-        return shell_sum(energy / normalisation, shells, num_shells)
+        energy = energy_coeff * sum(squared_magnitude(fft_block(component, flag)) for component in (fx, fy, fz))
+        return shell_sum(energy / normalisation, shells, num_shells, flag)
 
-    energy = _shard_map(spectrum_block, mesh=mesh, in_specs=(FIELD_SPEC,) * 3, out_specs=PartitionSpec())(fx, fy, fz)
+    energy = map_blocks(spectrum_block, mesh, (FIELD_SPEC,) * 3, PartitionSpec(), communicate)(fx, fy, fz)
     return shell_centres(num_cells, binning), energy
