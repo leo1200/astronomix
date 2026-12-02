@@ -11,7 +11,24 @@ discrete operator: growth rate Re(lambda), frequency Im(lambda).
 
 Setup (paper Sec. "Sensitivity analysis and eigen-initialization"): pure
 hydrodynamics on [0, 1]^2 at 300^2 cells, periodic in x and open in y, in single
-precision, WENO-Z. A single tanh transition across y_c = 1/2 in density (chi = 10
+precision or, with ``--double``, in double precision. The finite-difference
+scheme is chosen with ``--scheme``: ``riemann`` (the default) is the scheme
+with a Riemann flux (``FD_RIEMANN_IDEAL_GAS``: HLLC, SSPRK(5,4), CFL number
+1.0), ``weno`` the WENO-Z flux splitting (CFL number 1.5).
+
+The scheme with a Riemann flux has to be linearized in double precision
+(``--scheme riemann --double``). Its monotonicity-preserving bound keeps an
+interpolated face value that lies between the cell value and its monotone
+bound up to a relative tolerance of 1e-10, which is below the round-off of
+single precision: at (nearly) uniform data the single-precision evaluation
+lands on the clipping branch, whose derivative is not the derivative of the
+unlimited interpolation the scheme uses there, and the linearized operator
+gets hundreds of growing grid-scale modes (also for the homogeneous states)
+that the scheme itself does not have: evolved by the solver they decay. In
+double precision the test is exact and the linearization is that of the
+unlimited fifth-order scheme.
+
+A single tanh transition across y_c = 1/2 in density (chi = 10
 below, 1 above) and streamwise velocity (-/+ v_shear / 2, v_shear = M_b c_b with
 M_b = 0.5, c_b = sqrt(gamma P / rho_b)), uniform pressure P = 1, gamma = 5/3,
 smoothing length sigma = lambda_x / 10 with lambda_x = L_x / 2; the sharp
@@ -34,7 +51,10 @@ The script
 
 The spectra, the selected eigenvalue, the amplitude curves and the final
 states are written to ``data/eigen_initialization.npz``, from which
-``--plot-only`` redraws the three figures.
+``--plot-only`` redraws the three figures. These are the file names of
+``--scheme weno``; the default scheme writes ``data/eigen_initialization_riemann.npz``
+and ``figures/*_riemann.png``, and ``--double`` appends ``_fp64`` to both, so
+that the schemes and precisions do not overwrite each other.
 
 The slab geometry (a dense stream of half-width R_s, two interfaces, Mandelker
 et al. 2016) and a pressure perturbation are available through
@@ -42,13 +62,47 @@ et al. 2016) and a pressure perturbation are available through
 single interface.
 """
 
-# ==== GPU selection ====
+# ==== scheme and GPU selection ====
+import os as _os
 import sys as _sys
-if "--plot-only" not in _sys.argv:
+
+
+def _scheme_from_arguments(arguments):
+    """
+    The finite-difference scheme named on the command line (``--scheme riemann``
+    or ``--scheme weno``, also ``--scheme=...``); ``riemann`` without the
+    option. Read here, before the imports, since the scripts that import this
+    module (``eigen_spectrum_frozen_weights.py``) share the option.
+    """
+    scheme = "riemann"
+    for index, argument in enumerate(arguments):
+        if argument == "--scheme" and index + 1 < len(arguments):
+            scheme = arguments[index + 1]
+        elif argument.startswith("--scheme="):
+            scheme = argument.split("=", 1)[1]
+    if scheme not in ("riemann", "weno"):
+        raise SystemExit(f"--scheme must be riemann or weno, not {scheme!r}.")
+    return scheme
+
+
+#: The finite-difference scheme: ``riemann`` (Riemann flux) or ``weno`` (WENO-Z
+#: flux splitting).
+SCHEME = _scheme_from_arguments(_sys.argv)
+
+#: Double precision (``--double``); single precision without the option.
+DOUBLE = "--double" in _sys.argv
+
+# A GPU chosen by the caller (CUDA_VISIBLE_DEVICES) is kept.
+if "--plot-only" not in _sys.argv and "CUDA_VISIBLE_DEVICES" not in _os.environ:
     from autocvd import autocvd
     autocvd(num_gpus=1)
+
+# x64 has to be set before the first array is made.
+if DOUBLE:
+    import jax as _jax
+    _jax.config.update("jax_enable_x64", True)
 # ruff: noqa: E402
-# =======================
+# ==================================
 
 # general
 from dataclasses import dataclass
@@ -69,7 +123,7 @@ from matplotlib.colors import LogNorm
 
 # astronomix constants
 from astronomix import (
-    FINITE_DIFFERENCE,
+    FD_RIEMANN_IDEAL_GAS,
     OPEN_BOUNDARY,
     PALLAS,
     PERIODIC_BOUNDARY,
@@ -123,6 +177,23 @@ from astronomix.plotting_helpers.paper_style import (
 SCRIPT_DIRECTORY = Path(__file__).resolve().parent
 FIGURES_DIRECTORY = SCRIPT_DIRECTORY / "figures"
 DATA_DIRECTORY = SCRIPT_DIRECTORY / "data"
+
+#: Suffix of the data and figure files of the scheme: none for the WENO-Z flux
+#: splitting (the file names of the paper so far), ``_riemann`` for the scheme
+#: with a Riemann flux; ``_fp64`` is appended in double precision.
+OUTPUT_SUFFIX = ("" if SCHEME == "weno" else "_riemann") + ("_fp64" if DOUBLE else "")
+
+#: The CFL number of the scheme. The finite-difference CFL number counts the
+#: sum of the axis signal speeds. WENO-Z flux splitting: 1.5, close to the SSP
+#: limit of the five-stage SSPRK4 and stable for this smooth, subsonic flow.
+#: Riemann flux: 1.0, the CFL number of the preset (its guard takes the step
+#: 1 / lambda_max of one axis as the reference step).
+CFL_NUMBER = 1.5 if SCHEME == "weno" else 1.0
+
+#: The colour of the curves of the scheme in the growth figure: the
+#: finite-difference colour of the paper for the WENO-Z flux splitting, red for
+#: the scheme with a Riemann flux.
+SCHEME_COLOR = FD_COLOR if SCHEME == "weno" else "tab:red"
 
 # Geometry of the base state.
 SINGLE_INTERFACE = 0
@@ -285,10 +356,12 @@ def setup_khi_unperturbed_base(setup: KHISetup, return_snapshots=False):
     """
     # The padded grid is 300 + 2 x 4 = 308 cells per axis (300 + 2 x 8 = 316
     # with viscosity, whose stencil needs more ghost cells); a Pallas block has
-    # to divide it and be a power of two, so it is (4, 4).
+    # to divide it and be a power of two, so it is (4, 4). In double precision
+    # the scheme with a Riemann flux runs its array form (its kernels are
+    # single precision).
     config = SimulationConfig(
         backend_config=BackendConfig(backend=PALLAS, pallas_block_shape=(4, 4, 1)),
-        solver_config=FDSolverConfig(weno_z=True),
+        solver_config=FDSolverConfig(weno_z=True) if SCHEME == "weno" else FD_RIEMANN_IDEAL_GAS,
         progress_bar=True,
         dimensionality=2,
         box_size=box_size,
@@ -306,13 +379,10 @@ def setup_khi_unperturbed_base(setup: KHISetup, return_snapshots=False):
         snapshot_settings=SnapshotSettings(return_states=True),
     )
 
-    # The finite-difference CFL number counts the sum of the axis signal
-    # speeds; 1.5 is close to the SSP limit of the five-stage SSPRK4 and
-    # stable for this smooth, subsonic flow.
     params = SimulationParams(
         viscosity=setup.viscosity,
         t_end=setup.simulation_time,
-        C_cfl=1.5 if config.solver_mode == FINITE_DIFFERENCE else 0.4,
+        C_cfl=CFL_NUMBER,
         gamma=gamma,
     )
 
@@ -596,6 +666,40 @@ def find_numerical_eigenmode(
             f"k_y^eff/k_Nyq = {float(wavenumber_ratio[mode_index]):.3f}{marker}"
         )
 
+    # All growing modes above the round-off level of the neutral modes, by
+    # growth rate: the smooth localized modes and the grid-scale modes.
+    growth_rates = np.asarray(jnp.real(eigenvalues))
+    clearly_growing = np.flatnonzero(np.asarray(finite) & (growth_rates > 1e-3))
+    clearly_growing = clearly_growing[np.argsort(-growth_rates[clearly_growing])]
+    print(f"  Growing modes with Re(lambda) > 1e-3: {clearly_growing.size}")
+    for mode_index in clearly_growing[:30]:
+        print(
+            f"    index {int(mode_index):04d}, "
+            f"lambda = {growth_rates[mode_index]:+.6e} "
+            f"{float(jnp.imag(eigenvalues[mode_index])):+.6e} i, "
+            f"L = {float(localization[mode_index]):.3f}, "
+            f"k_y^eff/k_Nyq = {float(wavenumber_ratio[mode_index]):.3f}"
+        )
+
+    # The selection for other cutoffs: the localization cutoff over [0.1, 0.3]
+    # and the wavenumber cutoff over [0.15, 0.4] (the ranges quoted in the paper).
+    changed_selections = []
+    for other_localization_threshold in (0.10, 0.15, 0.20, 0.25, 0.30):
+        for other_wavenumber_threshold in (0.15, 0.20, 0.25, 0.30, 0.40):
+            accepted = (
+                finite
+                & growing
+                & (localization > other_localization_threshold)
+                & (wavenumber_ratio < other_wavenumber_threshold)
+            )
+            other_index = int(jnp.argmax(jnp.where(accepted, jnp.real(eigenvalues), -1e30)))
+            if not bool(jnp.any(accepted)) or other_index != selected_index:
+                changed_selections.append((other_localization_threshold, other_wavenumber_threshold))
+    print(
+        "  Selection for localization cutoffs 0.10 ... 0.30 and wavenumber cutoffs 0.15 ... 0.40: "
+        + ("unchanged" if not changed_selections else f"changed for (L, k) = {changed_selections}")
+    )
+
     # -------------------------------------------------------------
     # ======================= ↑ Mode selection ↑ ==================
     # -------------------------------------------------------------
@@ -829,7 +933,7 @@ def plot_eigenvalue_spectrum(spectra, eigenvalue):
         reserve_colorbar_space(axes[row, 0])
         attach_colorbar(figure, last_scatter, axes[row, 1], label=r"$k_y^\mathrm{eff}/k_{y,\mathrm{Nyq}}$")
     figure_legend(figure, ncols=1)
-    figure_path = layout_path(FIGURES_DIRECTORY / "eigenvalue_spectrum.png")
+    figure_path = layout_path(FIGURES_DIRECTORY / f"eigenvalue_spectrum{OUTPUT_SUFFIX}.png")
     figure.savefig(figure_path)
     plt.close(figure)
     print(f"saved {figure_path}")
@@ -919,7 +1023,7 @@ def eigenmode_growth_test(setup: KHISetup, kh_time, eigenmode_state, eigenvalue,
 
     DATA_DIRECTORY.mkdir(exist_ok=True)
     np.savez(
-        DATA_DIRECTORY / "eigen_initialization.npz",
+        DATA_DIRECTORY / f"eigen_initialization{OUTPUT_SUFFIX}.npz",
         eigenvalue=np.asarray(eigenvalue),
         kh_time=kh_time,
         simulation_time=setup.simulation_time,
@@ -969,13 +1073,13 @@ def plot_growth_transient(
         time_velocity,
         log_growth_velocity,
         label="transverse-velocity perturbation",
-        **variant_style(FD_COLOR),
+        **variant_style(SCHEME_COLOR),
     )
     axis.plot(
         time_eigenmode,
         log_growth_eigenmode,
         label="selected eigenmode",
-        color=FD_COLOR,
+        color=SCHEME_COLOR,
     )
     reference_time = np.linspace(0, end_time, 100)
     axis.plot(
@@ -990,7 +1094,7 @@ def plot_growth_transient(
     axis.set_xlabel(r"$t / \tau_\mathrm{KH}$")
     axis.set_ylabel(r"$\ln(A(t) / A_0)$")
     axis.legend(loc="lower right")
-    figure_path = layout_path(FIGURES_DIRECTORY / "eigenmode_transient_test.png")
+    figure_path = layout_path(FIGURES_DIRECTORY / f"eigenmode_transient_test{OUTPUT_SUFFIX}.png")
     figure.savefig(figure_path)
     plt.close(figure)
     print(f"saved {figure_path}")
@@ -1041,7 +1145,7 @@ def plot_final_states(final_fields):
     axes[0, 0].set_ylabel("velocity perturbation")
     axes[1, 0].set_ylabel("eigenmode")
     figure.tight_layout()
-    figure_path = layout_path(FIGURES_DIRECTORY / "eigenmode_final_states.png")
+    figure_path = layout_path(FIGURES_DIRECTORY / f"eigenmode_final_states{OUTPUT_SUFFIX}.png")
     figure.savefig(figure_path)
     plt.close(figure)
     print(f"saved {figure_path}")
@@ -1053,8 +1157,8 @@ def plot_final_states(final_fields):
 
 
 def plot_from_cache():
-    """Redraw the three figures from ``data/eigen_initialization.npz``."""
-    cached = dict(np.load(DATA_DIRECTORY / "eigen_initialization.npz"))
+    """Redraw the three figures from the data file of the scheme (``data/eigen_initialization.npz``)."""
+    cached = dict(np.load(DATA_DIRECTORY / f"eigen_initialization{OUTPUT_SUFFIX}.npz"))
     labels = ("upper state", "lower state", "khi unperturbed", "khi unperturbed smoothed")
     spectra = {
         label: (
@@ -1080,6 +1184,13 @@ if __name__ == "__main__" and "--plot-only" in _sys.argv:
     plot_from_cache()
 elif __name__ == "__main__":
     FIGURES_DIRECTORY.mkdir(exist_ok=True)
+    print(f"scheme: {SCHEME}, {'double' if DOUBLE else 'single'} precision, C_cfl = {CFL_NUMBER}", flush=True)
+    if SCHEME == "riemann" and not DOUBLE:
+        print(
+            "Note: in single precision the linearization of the monotonicity-preserving bound takes a "
+            "round-off branch (growing grid-scale modes that the scheme does not have); use --double.",
+            flush=True,
+        )
     paper_khi_setup, paper_kh_time = paper_setup()
 
     # Fig. kh-spectrum: the eigenspectra and the selected KH eigenmode.

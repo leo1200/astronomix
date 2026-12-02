@@ -4,12 +4,13 @@ The kernels of the hydrodynamic form of the finite-difference scheme with a Riem
 kernels per axis of ``_riemann_flux_pallas.py`` and the stage combination, for the ideal, the isothermal and the
 polytropic gas.
 
-The array form is the definition of the scheme, so every check compares the kernels with it, in float32 (the
-precision in which the kernels are compiled): two steps from a rough state with periodic boundaries and a few
-steps of a smooth state with open boundaries, through the interpreter on any device
-(``BackendConfig.pallas_interpret``) and compiled where a GPU is present. The two forms are different programs
-of the same arithmetic (the kernels project on the characteristic variables in primitive form), so the
-comparison is to rounding, not bitwise. What the predicate refuses runs in the array form.
+The array form is the definition of the scheme, so every check compares the kernels with it: two steps from a
+rough state with periodic boundaries and a few steps of a smooth state with open boundaries in float32, through
+the interpreter on any device (``BackendConfig.pallas_interpret``) and compiled where a GPU is present, the two
+steps from the rough state compiled in float64, and the adjoint kernels of the reverse mode with
+``BackendConfig.pallas_adjoint`` against the VJP of the array form (compiled, both precisions). The two forms are
+different programs of the same arithmetic (the kernels project on the characteristic variables in primitive
+form), so the comparison is to rounding, not bitwise. What the predicate refuses runs in the array form.
 
     JAX_PLATFORMS=cpu python -m pytest pytests/hydrodynamics/test_riemann_flux_hydro_kernels.py
 """
@@ -29,6 +30,7 @@ import jax.numpy as jnp
 
 # astronomix constants
 from astronomix.option_classes.simulation_config import (
+    BACKWARDS,
     FINITE_DIFFERENCE,
     IDEAL_GAS,
     ISOTHERMAL,
@@ -50,7 +52,16 @@ from astronomix.option_classes.simulation_config import (
 from astronomix.option_classes.simulation_params import SimulationParams
 
 # astronomix functions
+from astronomix._finite_difference._interface_fluxes._riemann_flux import (
+    interface_flux,
+    maximum_signal_speed,
+    reads_velocity_fall,
+    transverse_compression,
+    velocity_fall,
+)
 from astronomix._finite_difference._interface_fluxes._riemann_flux_pallas import _riemann_flux_pallas_supported
+from astronomix._finite_difference._ratio_rules import _floored_ratio
+from astronomix._fluid_equations._equations import conserved_state_from_primitive
 from astronomix.initial_condition_generation.construct_primitive_state import construct_primitive_state
 from astronomix.option_classes.simulation_config import finalize_config
 from astronomix.time_stepping.time_integration import time_integration
@@ -65,6 +76,10 @@ BOTH_PATHS = pytest.mark.parametrize(
     [True, pytest.param(False, marks=pytest.mark.gpu)],
     ids=["interpreted", "compiled"],
 )
+#: The solver options of the two forward schemes of the kernels: the default one (the smoothness switch of the
+#: cell-flux correction) and the one with the ramped correction weight (the basis blend acts in the MHD form only).
+SCHEMES = {"default": {}, "ramp": dict(correction_ramp=True)}
+BOTH_SCHEMES = pytest.mark.parametrize("scheme", list(SCHEMES))
 
 #: Bound on the largest difference between the kernels and the array form after two steps from the rough state
 #: (and after the steps with open boundaries), relative to the largest value of the state. Measured with the
@@ -73,12 +88,21 @@ BOTH_PATHS = pytest.mark.parametrize(
 #: float64 is 1.0e-15: single entries at which float32 rounding flips a selection. Compiled on a GH200: 2.9e-07 in
 #: 3D, 2.7e-07 in 1D and 2D, 1.4e-05 with open boundaries. The bound is five times the largest.
 STEP_TOLERANCE = 1e-4
+#: The same in float64 (compiled on a GH200: at most 6.9e-16 in 3D, 1.3e-16 in 1D).
+DOUBLE_STEP_TOLERANCE = 1e-12
+#: Bounds on the largest difference between a cotangent of the adjoint kernels (state, reference step, eta) and
+#: the VJP of the array form, relative to its largest value, per precision (the bounds of the MHD form). A
+#: near-tie of a selection that the two programs decide differently makes the derivative jump.
+ADJOINT_TOLERANCE = {"single": 1e-4, "double": 1e-11}
+ADJOINT_OUTLIERS = {"single": 1e-2, "double": 0.0}
 #: The ghost layers of the hydrodynamic form (``finalize_config``): a block of 8 cells tiles 16 + 2 * 4.
 GHOST_CELLS = 4
 
 
-def _config(equation_of_state, backend, interpret=False, boundary=PERIODIC_BOUNDARY, dimensionality=3, mhd=False):
-    """A finite-difference configuration of the hydrodynamic form with the preset of the gas."""
+def _config(equation_of_state, backend, interpret=False, boundary=PERIODIC_BOUNDARY, dimensionality=3, mhd=False,
+            scheme="default"):
+    """A configuration of the hydrodynamic form with the preset of the gas and a scheme of ``SCHEMES``."""
+    preset = FD_RIEMANN_IDEAL_GAS if equation_of_state == IDEAL_GAS else FD_RIEMANN_ISOTHERMAL
     side = BoundarySettings1D(boundary, boundary)
     return SimulationConfig(
         solver_mode=FINITE_DIFFERENCE,
@@ -89,7 +113,7 @@ def _config(equation_of_state, backend, interpret=False, boundary=PERIODIC_BOUND
         box_size=1.0,
         boundary_settings=side if dimensionality == 1 else BoundarySettings(*([side] * dimensionality)),
         backend_config=BackendConfig(backend=backend, pallas_interpret=interpret),
-        solver_config=FD_RIEMANN_IDEAL_GAS if equation_of_state == IDEAL_GAS else FD_RIEMANN_ISOTHERMAL,
+        solver_config=preset._replace(**SCHEMES[scheme]),
         progress_bar=False,
     )
 
@@ -125,6 +149,12 @@ def _state(config, registered_variables, rough):
     return construct_primitive_state(config=config, registered_variables=registered_variables, **fields)
 
 
+def _fraction_above(a, b, tolerance):
+    """The fraction of the entries at which a and b differ by more than ``tolerance`` times the largest value of b."""
+    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
+    return float(np.mean(np.abs(a - b) > tolerance * np.max(np.abs(b))))
+
+
 def _relative_difference(a, b):
     """max |a - b| relative to the largest value of b, and the number of differing entries."""
     a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
@@ -132,14 +162,14 @@ def _relative_difference(a, b):
 
 
 @functools.lru_cache(maxsize=None)
-def _run(equation_of_state, backend, interpret, boundary, dimensionality=3):
+def _run(equation_of_state, backend, interpret, boundary, dimensionality=3, dtype=jnp.float32, scheme="default"):
     """(initial state, final state): two steps from the rough state (periodic) or the smooth state (open)."""
-    config = _config(equation_of_state, backend, interpret, boundary, dimensionality)
+    config = _config(equation_of_state, backend, interpret, boundary, dimensionality, scheme=scheme)
     registered_variables = get_registered_variables(config)
-    state = _state(config, registered_variables, rough=boundary == PERIODIC_BOUNDARY)
+    state = _state(config, registered_variables, rough=boundary == PERIODIC_BOUNDARY).astype(dtype)
     config = finalize_config(config, state.shape)
     padded = jnp.zeros(
-        (registered_variables.num_vars,) + (NUM_CELLS + 2 * config.num_ghost_cells,) * dimensionality, jnp.float32
+        (registered_variables.num_vars,) + (NUM_CELLS + 2 * config.num_ghost_cells,) * dimensionality, dtype
     )
     assert bool(_riemann_flux_pallas_supported(padded, config)) == (backend == PALLAS)
     t_end = 0.004 if boundary == PERIODIC_BOUNDARY else 0.03
@@ -148,15 +178,16 @@ def _run(equation_of_state, backend, interpret, boundary, dimensionality=3):
 
 
 @pytest.mark.slow
+@BOTH_SCHEMES
 @BOTH_PATHS
 @THREE_GASES
-def test_step_of_the_kernels_equals_the_array_form(equation_of_state, interpret):
+def test_step_of_the_kernels_equals_the_array_form(equation_of_state, interpret, scheme):
     """Two steps from the rough state, periodic: the kernels against the array form, to rounding."""
-    state, array_form = _run(equation_of_state, NATIVE_JAX, False, PERIODIC_BOUNDARY)
-    _, kernels = _run(equation_of_state, PALLAS, interpret, PERIODIC_BOUNDARY)
+    state, array_form = _run(equation_of_state, NATIVE_JAX, False, PERIODIC_BOUNDARY, scheme=scheme)
+    _, kernels = _run(equation_of_state, PALLAS, interpret, PERIODIC_BOUNDARY, scheme=scheme)
     difference, differing = _relative_difference(kernels, array_form)
     change, _ = _relative_difference(array_form, state)
-    print(f"kernel steps eos {equation_of_state} interpret {interpret}: {differing} of {kernels.size} entries "
+    print(f"kernel steps {scheme} eos {equation_of_state} interpret {interpret}: {differing} of {kernels.size} entries "
           f"differ, largest difference {difference:.2e} of the largest value (the steps change {change:.2e})")
     assert kernels.dtype == np.float32 and np.all(np.isfinite(kernels))
     assert change > 1e-2
@@ -178,6 +209,85 @@ def test_lower_dimensional_steps_of_the_kernels_equal_the_array_form(dimensional
     assert kernels.dtype == np.float32 and np.all(np.isfinite(kernels))
     assert change > 1e-2
     assert difference < STEP_TOLERANCE
+
+
+@pytest.mark.slow
+@pytest.mark.gpu
+@THREE_GASES
+@pytest.mark.parametrize("dimensionality", [1, 3], ids=["1d", "3d"])
+def test_steps_of_the_kernels_equal_the_array_form_in_double_precision(dimensionality, equation_of_state):
+    """The two steps from the rough state in float64: the compiled kernels against the array form, to rounding."""
+    with jax.enable_x64(True):
+        _, array_form = _run(equation_of_state, NATIVE_JAX, False, PERIODIC_BOUNDARY, dimensionality, jnp.float64)
+        _, kernels = _run(equation_of_state, PALLAS, False, PERIODIC_BOUNDARY, dimensionality, jnp.float64)
+        difference, differing = _relative_difference(kernels, array_form)
+        print(f"{dimensionality}D kernel steps float64 eos {equation_of_state}: {differing} of {kernels.size} entries "
+              f"differ, largest difference {difference:.2e} of the largest value")
+        assert kernels.dtype == np.float64 and np.all(np.isfinite(kernels))
+        assert difference < DOUBLE_STEP_TOLERANCE
+
+
+def _flux_cotangents(config, params, registered_variables, state, cotangent):
+    """
+    Per axis the cotangents of state, reference step, eta and (where the scheme reads it: the ramped correction
+    weight) velocity fall of ``interface_flux``, in one program (one build of the adjoint kernels serves the axes).
+    """
+    etas = transverse_compression(state, params, config, registered_variables)
+    falls = [None] * config.dimensionality
+    if reads_velocity_fall(config):
+        falls = velocity_fall(state, params, config, registered_variables)
+    cotangents = []
+    for axis in range(config.dimensionality):
+        reference_step = _floored_ratio(1.0, maximum_signal_speed(state, params, config, registered_variables, axis))
+
+        def flux(conserved_state, step, compression, sensor=None, axis=axis):
+            return interface_flux(
+                conserved_state, None, step, compression, sensor, params, config, registered_variables, axis
+            )
+
+        primals = (state, reference_step, etas[axis]) + (() if falls[axis] is None else (falls[axis],))
+        _, flux_vjp = jax.vjp(flux, *primals)
+        cotangents.append(flux_vjp(cotangent))
+    return cotangents
+
+
+@pytest.mark.slow
+@pytest.mark.gpu
+@BOTH_SCHEMES
+@pytest.mark.parametrize("precision", ["single", "double"])
+@pytest.mark.parametrize("dimensionality", [1, 3], ids=["1d", "3d"])
+@THREE_GASES
+def test_adjoint_kernels_equal_the_vjp_of_the_array_form(equation_of_state, dimensionality, precision, scheme):
+    """
+    The reverse mode of the interface flux with ``pallas_adjoint`` (the adjoint kernels) against the VJP of the
+    array form, per axis, at the conserved state of the rough state and a random cotangent.
+    """
+    with jax.enable_x64(precision == "double"):
+        dtype = jnp.float64 if precision == "double" else jnp.float32
+        params = _params(0.004)
+        results = {}
+        for backend in (NATIVE_JAX, PALLAS):
+            config = _config(equation_of_state, backend, dimensionality=dimensionality, scheme=scheme)
+            registered_variables = get_registered_variables(config)
+            primitive = _state(config, registered_variables, rough=True).astype(dtype)
+            config = finalize_config(config, primitive.shape)
+            config = config._replace(
+                differentiation_mode=BACKWARDS, backend_config=config.backend_config._replace(pallas_adjoint=True)
+            )
+            state = conserved_state_from_primitive(primitive, params.gamma, config, registered_variables)
+            cotangent = jax.random.normal(jax.random.key(7), state.shape, dtype)
+            cotangents = jax.jit(_flux_cotangents, static_argnums=(0, 2))
+            results[backend] = cotangents(config, params, registered_variables, state, cotangent)
+        for axis in range(dimensionality):
+            for name, kernels, array_form in zip(
+                ("state", "reference step", "eta", "fall"), results[PALLAS][axis], results[NATIVE_JAX][axis]
+            ):
+                difference, _ = _relative_difference(kernels, array_form)
+                print(f"adjoint {precision} {scheme} {dimensionality}D eos {equation_of_state} axis {axis}, {name}: "
+                      f"{difference:.2e}")
+                assert kernels.dtype == dtype
+                assert np.all(np.isfinite(kernels))
+                assert _fraction_above(kernels, array_form, ADJOINT_TOLERANCE[precision]) <= ADJOINT_OUTLIERS[precision]
 
 
 @pytest.mark.slow

@@ -16,14 +16,42 @@ uses its names. ``_interface_flux_x`` returns the flux at the faces i + 1/2
     4. Riemann flux F^RS (section "The flux at the face"): HLLEM-T for a
        barotropic gas, HLLD with bounded outer speeds for the ideal gas, or
        HLL for both,
-    5. cell-flux correction F^c with the smoothness switch,
+    5. cell-flux correction F^c with the smoothness switch per component or,
+       with ``FDSolverConfig.correction_ramp``, with the correction weight (a
+       shock sensor with two ramps, continuous in the state),
     6. H-correction F^H,
     7. guard: the flux limited towards the first-order Lax-Friedrichs flux
        (section "The guard").
 
-The three services of a stage are ``maximum_signal_speed`` (the reference step
-of the guard), ``transverse_compression`` (the eta of the H-correction) and
-``interface_flux`` (the seven steps along one axis).
+With ``FDSolverConfig.smooth_limiters`` the limiters of step 3 follow the shock
+sensor sigma of ``_limiter_sensor`` (1 in smooth flow, 0 at a shock and at the
+``LIMITER_REACH`` faces on either side of it): the relative epsilon of the
+WENO5-Z weights goes from ``WENO_EPSILON_RELATIVE`` at sigma = 0 to
+``WENO_EPSILON_RELATIVE_SMOOTH`` at sigma = 1 on a logarithmic scale, and every
+MP bound is weighted by 1 - sigma (``_limiters``). At a marked face the
+limiters are those of the default scheme, in smooth flow they are relaxed.
+Without the option no value of the module changes.
+
+The default configuration is the scheme of the paper: the smoothness switch
+and the characteristic face values. ``FDSolverConfig.correction_ramp`` and
+``FDSolverConfig.basis_blend`` select the ramped weight of step 5 and the
+blend of the characteristic with the component-wise face values in step 3
+(``_basis_weight``); ``smooth_limiters`` is built on both.
+
+With ``FDSolverConfig.ad_smooth_sibling`` the flux of ``interface_flux`` has
+the values of the configured scheme and the derivative of its smooth sibling
+(``sibling_config``: the same configuration with the ramped weight, the basis
+blend and the smooth limiters) at the same state: the straight-through rule
+``_straight_through.with_derivative_of_sibling``. A run that is not
+differentiated does not evaluate the sibling.
+
+The services of a stage are ``maximum_signal_speed`` (the reference step
+of the guard), ``transverse_compression`` (the eta of the H-correction),
+``velocity_fall`` (the shock sensor of the correction weight and of the
+smooth limiters; ``reads_velocity_fall`` says whether the configured scheme
+reads it), ``interface_flux`` (the seven steps along one axis) and, with
+``smooth_limiters``, ``edge_limiter_sensors`` (the sensor sigma for the edge
+values of the constrained transport).
 
 Layout: arrays with the variable axis first follow the variable registry and
 have the rows of the state passed in (the row of the normal field B_x and any
@@ -45,7 +73,7 @@ the zero-field form of HLLEM-T) and the guard (no hole bound).
 from functools import partial
 
 # typing
-from typing import List, NamedTuple, Optional, Tuple, Union
+from typing import List, NamedTuple, Optional, Sequence, Tuple, Union
 from jaxtyping import Array, Bool, Float
 
 # jax
@@ -54,6 +82,7 @@ import jax.numpy as jnp
 
 # astronomix constants
 from astronomix.option_classes.simulation_config import (
+    BACKWARDS,
     FIELD_TYPE,
     HLL,
     HLLC,
@@ -77,9 +106,11 @@ from astronomix.variable_registry.registered_variables import RegisteredVariable
 
 # astronomix functions
 from astronomix._finite_difference._magnetic_update._flux_form_ct import (
+    _sensor_weighted_epsilon,
     _weno5z_point_interpolation,
 )
 from astronomix._finite_difference._ratio_rules import _floored_ratio
+from astronomix._finite_difference._straight_through import sibling_config, with_derivative_of_sibling
 from astronomix._fluid_equations._eigen_mhd import (
     _eigenvector_blocks,
     _left_eigenvector_rows,
@@ -98,8 +129,52 @@ from astronomix._stencil_operations._stencil_operations import _shift
 WENO_EPSILON_RELATIVE = 1e-6
 EPSILON_FLOOR = 1e-30
 
+# the relative epsilon in smooth flow with ``FDSolverConfig.smooth_limiters``
+# (where the shock sensor is one; ``WENO_EPSILON_RELATIVE`` where it is zero):
+# the weights are near the linear ones where the stencil varies by less than
+# about ten per cent of its largest value. With 1e-3 the transposed tangent of
+# the scheme grew without bound on states of a 128^3 inverse problem (a
+# gradient 10^3 times too large); with 1e-2 it stays bounded there.
+WENO_EPSILON_RELATIVE_SMOOTH = 1e-2
+
+# the derivative of the MP bound keeps the interpolated value within this many
+# rounding units of the precision (squared, relative) of the kept interval
+MP_DERIVATIVE_TOLERANCE = 64.0
+
+# the characteristic face values are blended with the component-wise ones
+# where the transverse field is below this fraction of the field (the basis
+# rotates with B_t / |B_t| and is singular at B_t = 0)
+BASIS_BLEND = 0.05
+
+# the blend acts on every component of ``Primitives`` the gas carries (rho, v,
+# B_y, B_z and, for an ideal gas, P): blending only the transverse ones leaves
+# the fast / slow mode weights steep in rho, v_x, P near the triple point
+# (the exact gradient of a 32^3 turbulent run then grows by three orders of
+# magnitude)
+
 # fraction chi of the reference density in the hole bound of the guard
 HOLE_FRACTION = 0.5
+
+# ramps of the correction weight: the full correction below a velocity fall of
+# 0.5 fast speeds and a density ratio of 4, none above 0.75 and 6
+FALL_ON = 0.5
+FALL_OFF = 0.75
+RATIO_ON = 4.0
+RATIO_OFF = 6.0
+
+# ramps of the shock sensor sigma of the smooth limiters
+# (``FDSolverConfig.smooth_limiters``): relaxed limiters (sigma = 1) below a
+# velocity fall of 0.15 fast speeds and a density ratio of 2, the limiters of
+# the default scheme (sigma = 0) above 0.3 and 4
+LIMITER_FALL_ON = 0.15
+LIMITER_FALL_OFF = 0.3
+LIMITER_RATIO_ON = 2.0
+LIMITER_RATIO_OFF = 4.0
+
+# the sensor of a face is the smallest value over this many faces on either
+# side of it along the sweep: the limiters of the default scheme also next to
+# a marked face
+LIMITER_REACH = 3
 
 SCALAR = Union[float, Float[Array, ""]]
 
@@ -115,6 +190,16 @@ class SchemeSetup(NamedTuple):
     riemann_solver: int
     #: The WENO weights are constants of the differentiation.
     frozen_weights: bool
+    #: The cell-flux correction takes the ramped correction weight
+    #: (``FDSolverConfig.correction_ramp``; else the smoothness switch).
+    correction_ramp: bool
+    #: The characteristic face values are blended with the component-wise
+    #: ones where the transverse field vanishes (``FDSolverConfig.basis_blend``).
+    basis_blend: bool
+    #: Smooth limiters (``FDSolverConfig.smooth_limiters``): the epsilon of
+    #: the WENO5-Z weights and the weight of the MP bounds follow the shock
+    #: sensor of ``_limiter_sensor`` (``_limiters``).
+    smooth_limiters: bool
     #: ``IDEAL_GAS``, ``ISOTHERMAL`` or ``POLYTROPIC``.
     equation_of_state: int
     #: The MHD form (or the hydrodynamic form).
@@ -175,6 +260,9 @@ def _scheme_setup(
     return SchemeSetup(
         riemann_solver=riemann_solver,
         frozen_weights=config.solver_config.weno_ad_frozen_weights,
+        correction_ramp=config.solver_config.correction_ramp,
+        basis_blend=config.solver_config.basis_blend,
+        smooth_limiters=config.solver_config.smooth_limiters,
         equation_of_state=config.equation_of_state,
         mhd=config.mhd,
         dimensionality=config.dimensionality,
@@ -191,6 +279,21 @@ def _scheme_setup(
         minimum_density=params.minimum_density,
         minimum_pressure=params.minimum_pressure,
     )
+
+
+class Limiters(NamedTuple):
+    """
+    What steers the limiters of the face values of a sweep (``_limiters``):
+    constants in the default scheme, fields at the faces i + 1/2 with
+    ``FDSolverConfig.smooth_limiters``.
+    """
+
+    #: Epsilon of the WENO5-Z weights relative to the largest squared value of
+    #: the stencil.
+    relative_epsilon: Union[float, FIELD_TYPE]
+    #: Shock sensor that weights the MP bounds (1: no bound, 0: the bound);
+    #: None: the bound itself.
+    sigma: Optional[FIELD_TYPE]
 
 
 class Primitives(NamedTuple):
@@ -655,13 +758,20 @@ def _mp_limit(u, um2, um1, u0, up1, up2, alpha=4.0):
     up to a relative tolerance; otherwise it is clipped to the interval
     [u^min, u^max] built from u_i, u_{i+1}, u^UL, u^MD and u^LC, which allows
     smooth extrema. alpha = 4; no free parameter.
+
+    The value is continuous in the data (the interval [u_i, u^MP] lies in
+    [u^min, u^max]); at its kinks the derivative is the one of the kept value
+    wherever u is within the rounding of the precision of the interval
+    (``MP_DERIVATIVE_TOLERANCE``, wider than the tolerance of the value in
+    float32), so that the linearisation of a uniform state is the one of the
+    unbounded interpolation in either precision.
     """
-    scale = (
-        jnp.maximum(jnp.maximum(jnp.abs(um1), jnp.abs(u0)), jnp.abs(up1)) ** 2 * 1e-20
-        + EPSILON_FLOOR
-    )
+    magnitude2 = jnp.maximum(jnp.maximum(jnp.abs(um1), jnp.abs(u0)), jnp.abs(up1)) ** 2
+    scale = magnitude2 * 1e-20 + EPSILON_FLOOR
+    rounding = (MP_DERIVATIVE_TOLERANCE * jnp.finfo(jnp.result_type(u)).eps) ** 2
     u_mp = u0 + _minmod2(up1 - u0, alpha * (u0 - um1))
-    keep = (u - u0) * (u - u_mp) <= scale
+    deviation = (u - u0) * (u - u_mp)
+    keep = deviation <= scale
     d_m = um2 - 2.0 * um1 + u0
     d_0 = um1 - 2.0 * u0 + up1
     d_p = u0 - 2.0 * up1 + up2
@@ -678,38 +788,89 @@ def _mp_limit(u, um2, um1, u0, up1, up2, alpha=4.0):
         jnp.maximum(jnp.maximum(u0, up1), u_md),
         jnp.maximum(jnp.maximum(u0, u_ul), u_lc),
     )
-    return jnp.where(keep, u, jnp.minimum(jnp.maximum(u, u_min), u_max))
+    bounded = jnp.where(keep, u, jnp.minimum(jnp.maximum(u, u_min), u_max))
+    differentiated = jnp.where(deviation <= magnitude2 * max(1e-20, rounding) + EPSILON_FLOOR, u, bounded)
+    return jax.lax.stop_gradient(bounded) + (differentiated - jax.lax.stop_gradient(differentiated))
 
 
-def _mp_bounded_pair(u_L, u_R, u):
+def _mp_bounded_pair(u_L, u_R, u, sigma: Optional[FIELD_TYPE]):
     """
     The MP bound on the left and the right value at i + 1/2; ``u`` holds the
     cell values u_{i-2} .. u_{i+3} (the right value sees them mirrored).
+
+    With the shock sensor ``sigma`` of the smooth limiters at the face
+    (``Limiters.sigma``; None without ``smooth_limiters``) the bound is
+    weighted,
+
+        u + (1 - sigma) (MP(u) - u),
+
+    on both sides: the value itself in smooth flow (sigma = 1), the bound at
+    a shock (sigma = 0). It is evaluated as MP(u) + sigma (u - MP(u)), which
+    is the bound to the last bit where sigma = 0.
     """
-    u_L = _mp_limit(u_L, u[0], u[1], u[2], u[3], u[4])
-    u_R = _mp_limit(u_R, u[5], u[4], u[3], u[2], u[1])
-    return u_L, u_R
+    bounded_L = _mp_limit(u_L, u[0], u[1], u[2], u[3], u[4])
+    bounded_R = _mp_limit(u_R, u[5], u[4], u[3], u[2], u[1])
+    if sigma is None:
+        return bounded_L, bounded_R
+    return bounded_L + sigma * (u_L - bounded_L), bounded_R + sigma * (u_R - bounded_R)
 
 
-def _weno5z_face_values(w, frozen_weights: bool):
+def _weno5z_face_values(w, limiters: Limiters, frozen_weights: bool):
     """
     Left and right WENO5-Z point values at i + 1/2 of one characteristic
-    variable, with the MP bound. ``w`` holds w_{i-2} .. w_{i+3}; the left value
-    uses w_{i-2} .. w_{i+2}, the right value w_{i+3} .. w_{i-1}. Both share
+    variable (or of one primitive component), with the MP bound. ``w`` holds
+    w_{i-2} .. w_{i+3}; the left value uses w_{i-2} .. w_{i+2}, the right
+    value w_{i+3} .. w_{i-1}. Both share
 
-        epsilon = 1e-6 max_m w_m^2 + 1e-30        (eq. ``weno_eps``)
+        epsilon = epsilon_rel max_m w_m^2 + 1e-30        (eq. ``weno_eps``)
 
     in the weights alpha_k = d_k (1 + tau_5 / (IS_k + epsilon)) of Borges et
-    al. (2008). With ``frozen_weights`` the weights are constants of the
-    differentiation.
+    al. (2008), epsilon_rel = ``limiters.relative_epsilon``: 1e-6 in the
+    default scheme, the field of the shock sensor at the faces with the smooth
+    limiters (``_limiters``). The MP bound is weighted by ``limiters.sigma``
+    (``_mp_bounded_pair``). With ``frozen_weights`` the weights are constants
+    of the differentiation.
     """
     scale2 = w[0] * w[0]
     for w_m in w[1:]:
         scale2 = jnp.maximum(scale2, w_m * w_m)
-    epsilon = WENO_EPSILON_RELATIVE * scale2 + EPSILON_FLOOR
+    epsilon = limiters.relative_epsilon * scale2 + EPSILON_FLOOR
     w_L = _weno5z_point_interpolation(w[0], w[1], w[2], w[3], w[4], epsilon, frozen_weights)
     w_R = _weno5z_point_interpolation(w[5], w[4], w[3], w[2], w[1], epsilon, frozen_weights)
-    return _mp_bounded_pair(w_L, w_R, w)
+    return _mp_bounded_pair(w_L, w_R, w, limiters.sigma)
+
+
+def _basis_weight(bar: InterfaceState) -> FIELD_TYPE:
+    """
+    The weight mu of the characteristic face values (eq. ``basis_blend``),
+
+        mu = clip(|B_t| / (BASIS_BLEND |B|), 0, 1),    mu = 1 where B = 0,
+
+    of the interface state: below |B_t| = BASIS_BLEND |B| the face values go
+    over continuously into the component-wise ones, so that they stay
+    Lipschitz in the state where the direction B_t / |B_t| of the basis turns
+    fast (and at the triple point, which lies on B_t = 0).
+    """
+    B_t2 = bar.By * bar.By + bar.Bz * bar.Bz
+    B2 = bar.Bx * bar.Bx + B_t2
+    mu = jnp.clip(_floored_ratio(zero_safe_sqrt(B_t2), BASIS_BLEND * zero_safe_sqrt(B2)), 0.0, 1.0)
+    return jnp.where(B2 > 0.0, mu, 1.0)
+
+
+def _blended_with_components(V_L, V_R, cells, mu, limiters: Limiters, setup: SchemeSetup):
+    """
+    The components of both sides (rho, v, B_y, B_z and, for an ideal gas, P)
+    blended with their component-wise values, V^c + mu (V - V^c) where
+    mu < 1 (V itself where mu = 1), V^c the WENO5-Z value with the MP bound
+    of the component interpolated alone (``_weno5z_face_values``, with the
+    same ``limiters`` as the characteristic values).
+    """
+    sides = (list(V_L), list(V_R))
+    for k in range(7 if setup.equation_of_state == IDEAL_GAS else 6):
+        c_L, c_R = _weno5z_face_values([V_m[k] for V_m in cells], limiters, setup.frozen_weights)
+        for side, c in zip(sides, (c_L, c_R)):
+            side[k] = jnp.where(mu < 1.0, c + mu * (side[k] - c), side[k])
+    return Primitives(*sides[0]), Primitives(*sides[1])
 
 
 def _admissible(
@@ -752,6 +913,7 @@ def _face_states(
     bar: InterfaceState,
     rows: List[STATE_TYPE_ALTERED],
     columns: List[STATE_TYPE_ALTERED],
+    limiters: Limiters,
     setup: SchemeSetup,
 ) -> Tuple[Primitives, Primitives]:
     """
@@ -762,10 +924,17 @@ def _face_states(
         w^s_L, w^s_R                                  WENO5-Z values, MP bound,
         V_L,R = T^-1 sum_s R^s w^s_L,R                back-transformation,
 
+    with ``setup.basis_blend`` (MHD form) the blend with the component-wise
+    values (``_blended_with_components``),
     then the MP bound on every primitive component with the cell values as
     neighbours, the pressure P(rho) of a barotropic gas, and the
     admissibility limit. The pressure of the polytropic gas is P(rho) of the
     admissible density: before the limit the density can be negative.
+
+    ``limiters`` (``_limiters``) holds the relative epsilon of the WENO5-Z
+    weights (characteristic values and component-wise values of the basis
+    blend) and the shock sensor that weights every MP bound of the function
+    (on those values and on the primitive components).
     """
     cells = [Primitives(*(_at(f, offset) for f in V)) for offset in range(-2, 4)]
     stencil = [_linearised_conserved(V_m, bar, setup) for V_m in cells]
@@ -774,18 +943,22 @@ def _face_states(
     U_R = jnp.zeros_like(stencil[0])
     for row, column in zip(rows, columns):
         w = [jnp.sum(row * U_m, axis=0) for U_m in stencil]
-        w_L, w_R = _weno5z_face_values(w, setup.frozen_weights)
+        w_L, w_R = _weno5z_face_values(w, limiters, setup.frozen_weights)
         U_L = U_L + column * w_L[None]
         U_R = U_R + column * w_R[None]
     V_L = _primitives_from_linearised(U_L, bar, setup)
     V_R = _primitives_from_linearised(U_R, bar, setup)
+    ideal_gas = setup.equation_of_state == IDEAL_GAS
+    carried = _carried_components(setup)
+    if setup.mhd and setup.basis_blend:
+        V_L, V_R = _blended_with_components(V_L, V_R, cells, _basis_weight(bar), limiters, setup)
 
     # MP bound on the interpolated primitive components (a barotropic pressure
     # is not interpolated: it follows from the bounded density)
-    ideal_gas = setup.equation_of_state == IDEAL_GAS
-    carried = _carried_components(setup)
     bounded = [
-        _mp_bounded_pair(V_L[k], V_R[k], [V_m[k] for V_m in cells]) if carried[k] else (V_L[k], V_R[k])
+        _mp_bounded_pair(V_L[k], V_R[k], [V_m[k] for V_m in cells], limiters.sigma)
+        if carried[k]
+        else (V_L[k], V_R[k])
         for k in range(7 if ideal_gas else 6)
     ]
     V_i, V_ip1 = cells[2], cells[3]
@@ -1118,7 +1291,7 @@ def _riemann_flux(
     return _hll_flux(L, R, S_L, S_R, inv)
 
 
-# ================ 5. cell-flux correction, smoothness switch =================
+# ========= 5. cell-flux correction: smoothness switch, correction weight =====
 
 
 def _window_not_smooth(a, b, c, d, e) -> Bool[Array, "..."]:
@@ -1135,23 +1308,132 @@ def _window_not_smooth(a, b, c, d, e) -> Bool[Array, "..."]:
     return IS_max - IS_min > IS_min
 
 
+def _ramp(x: FIELD_TYPE, on: float, off: float) -> FIELD_TYPE:
+    """One below ``on``, zero above ``off``, linear in between: clip((off - x) / (off - on), 0, 1)."""
+    return jnp.clip((off - x) * (1.0 / (off - on)), 0.0, 1.0)
+
+
+def _shock_sensor(
+    rho: FIELD_TYPE,
+    fall: FIELD_TYPE,
+    offsets: Sequence[int],
+    axis: int,
+    fall_on: float,
+    fall_off: float,
+    ratio_on: float,
+    ratio_off: float,
+) -> FIELD_TYPE:
+    """
+    The shock sensor with two ramps over the cells i + m, m in ``offsets``,
+    along ``axis`` (stored at index i),
+
+        min(ramp(phi; fall_on, fall_off), ramp(r; ratio_on, ratio_off)),
+        phi = max_m g_{i+m},    r = max_m rho_{i+m} / min_m rho_{i+m},
+
+    g the velocity fall next to a cell along ``axis`` (``velocity_fall``):
+    one where the flow is smooth over the cells (below both lower ends), zero
+    at a shock (above either upper end), continuous in the state.
+    """
+    first = offsets[0]
+    phi, rho_min, rho_max = _at(fall, first, axis), _at(rho, first, axis), _at(rho, first, axis)
+    for offset in offsets[1:]:
+        phi = jnp.maximum(phi, _at(fall, offset, axis))
+        rho_min = jnp.minimum(rho_min, _at(rho, offset, axis))
+        rho_max = jnp.maximum(rho_max, _at(rho, offset, axis))
+    return jnp.minimum(
+        _ramp(phi, fall_on, fall_off), _ramp(_floored_ratio(rho_max, rho_min), ratio_on, ratio_off)
+    )
+
+
+def _correction_weight(rho: FIELD_TYPE, fall: FIELD_TYPE) -> FIELD_TYPE:
+    """
+    The weight s of the cell-flux correction at i + 1/2 with
+    ``FDSolverConfig.correction_ramp`` (eq. ``weight``), a shock sensor with
+    two ramps,
+
+        s = min(ramp(phi; 0.5, 0.75), ramp(r; 4, 6)),
+        phi = max_{m = i-2 .. i+3} g_m,    r = max_m rho_m / min_m rho_m,
+
+    g the velocity fall next to a cell (``velocity_fall``), so that phi is the
+    largest fall between two neighbours among the cells i - 3 .. i + 4, and r
+    the density ratio over the cells i - 2 .. i + 3 of the correction. s is
+    one below both lower ends, zero above either upper end (the correction is
+    dropped there) and continuous in the state (Lipschitz where rho > 0).
+    """
+    return _shock_sensor(rho, fall, range(-2, 4), 0, FALL_ON, FALL_OFF, RATIO_ON, RATIO_OFF)
+
+
+def _limiter_sensor(rho: FIELD_TYPE, fall: FIELD_TYPE, axis: int = 0) -> FIELD_TYPE:
+    """
+    The shock sensor sigma of the smooth limiters
+    (``FDSolverConfig.smooth_limiters``) at i + 1/2 along ``axis`` (the first
+    axis in the sweep layout of ``_interface_flux_x``),
+
+        sigma_{i+1/2} = min_{k = -3 .. 3} sigma^0_{i+k+1/2},
+        sigma^0 = min(ramp(phi; 0.15, 0.3), ramp(r; 2, 4)),
+
+    phi and r the two quantities of the correction weight
+    (``_correction_weight``: the largest velocity fall and the density ratio
+    over the cells i - 2 .. i + 3) with lower ramps, and the smallest value
+    over ``LIMITER_REACH`` faces on either side along the sweep: sigma = 0 at
+    a marked face and at the three faces on either side of it (the limiters
+    of the default scheme), sigma = 1 where the flow is smooth over all of
+    them (the relaxed limiters). It reads the cells i - 6 .. i + 7.
+    """
+    marked = _shock_sensor(
+        rho, fall, range(-2, 4), axis, LIMITER_FALL_ON, LIMITER_FALL_OFF, LIMITER_RATIO_ON, LIMITER_RATIO_OFF
+    )
+    sigma = marked
+    for offset in range(1, LIMITER_REACH + 1):
+        sigma = jnp.minimum(sigma, jnp.minimum(_at(marked, offset, axis), _at(marked, -offset, axis)))
+    return sigma
+
+
+def _limiters(rho: FIELD_TYPE, fall: FIELD_TYPE, setup: SchemeSetup) -> Limiters:
+    """
+    The limiters of the face values of a sweep. Default scheme: the relative
+    epsilon ``WENO_EPSILON_RELATIVE`` of the WENO5-Z weights and the MP bound
+    itself. With ``setup.smooth_limiters`` both follow the shock sensor sigma
+    of the faces (``_limiter_sensor``, formed once per sweep):
+
+        epsilon_rel = exp((1 - sigma) ln(1e-6) + sigma ln(1e-2)),
+        u <- u + (1 - sigma) (MP(u) - u)        for every MP bound,
+
+    the weights and the bound of the default scheme where sigma = 0, nearly
+    linear weights (``WENO_EPSILON_RELATIVE_SMOOTH``) and no bound where
+    sigma = 1.
+    """
+    if not setup.smooth_limiters:
+        return Limiters(WENO_EPSILON_RELATIVE, None)
+    sigma = _limiter_sensor(rho, fall)
+    return Limiters(_sensor_weighted_epsilon(sigma, WENO_EPSILON_RELATIVE, WENO_EPSILON_RELATIVE_SMOOTH), sigma)
+
+
 def _cell_flux_correction(
-    F_RS: STATE_TYPE_ALTERED, F: STATE_TYPE_ALTERED
+    F_RS: STATE_TYPE_ALTERED, F: STATE_TYPE_ALTERED, weight: Optional[FIELD_TYPE]
 ) -> STATE_TYPE_ALTERED:
     """
-    The cell-flux correction of Jiang, Shu & Zhang (2013) with the smoothness
-    switch (eqs. ``jsz``, ``switch``),
+    The cell-flux correction of Jiang, Shu & Zhang (2013) (eq. ``jsz``),
 
         F^c = F^RS - Delta^2 f / 24 + 7 Delta^4 f / 5760,
 
     Delta^2 f and Delta^4 f the central differences of the cell fluxes
     f_m = F_x(q_m), m = i - 2 .. i + 3, for dx^2 f_xx and dx^4 f_xxxx at
-    i + 1/2. A flux component whose cell fluxes are not smooth on the window
-    i - 2 .. i + 2 or i - 1 .. i + 3 keeps F^c = F^RS.
+    i + 1/2.
+
+    ``weight`` None (the default scheme): with the smoothness switch (eq.
+    ``switch``), a flux component whose cell fluxes are not smooth on the
+    window i - 2 .. i + 2 or i - 1 .. i + 3 keeps F^c = F^RS.
+
+    ``weight`` the correction weight s (``FDSolverConfig.correction_ramp``,
+    eq. ``weight``): F^c = F^RS + s (-Delta^2 f / 24 + 7 Delta^4 f / 5760) for
+    every component; s = 1 is the full correction, s = 0 keeps F^RS.
     """
     f_m2, f_m1, f_0, f_p1, f_p2, f_p3 = (_at_state(F, k) for k in range(-2, 4))
     d2f = (-5.0 * (f_m2 + f_p3) + 39.0 * (f_m1 + f_p2) - 34.0 * (f_0 + f_p1)) / 48.0
     d4f = (f_m2 - 3.0 * f_m1 + 2.0 * f_0 + 2.0 * f_p1 - 3.0 * f_p2 + f_p3) / 2.0
+    if weight is not None:
+        return F_RS + weight[None] * (7.0 * d4f / 5760.0 - d2f / 24.0)
     F_c = F_RS - d2f / 24.0 + 7.0 * d4f / 5760.0
     not_smooth_left = _window_not_smooth(f_m2, f_m1, f_0, f_p1, f_p2)
     not_smooth_right = _window_not_smooth(f_m1, f_0, f_p1, f_p2, f_p3)
@@ -1342,6 +1624,7 @@ def _interface_flux_x(
     face_field: FIELD_TYPE,
     reference_step: SCALAR,
     eta: FIELD_TYPE,
+    fall: FIELD_TYPE,
     params: SimulationParams,
     config: SimulationConfig,
     registered_variables: RegisteredVariables,
@@ -1357,6 +1640,9 @@ def _interface_flux_x(
             hydrodynamic form.
         reference_step: The reference step 1 / lambda of the guard.
         eta: The transverse compression of the cells for the H-correction.
+        fall: The velocity fall next to the cells for the correction weight
+            (and, with ``smooth_limiters``, for the sensor of the limiters);
+            None where the scheme reads none (``reads_velocity_fall``).
         params: The simulation parameters.
         config: The simulation configuration.
         registered_variables: The registered variables.
@@ -1367,6 +1653,8 @@ def _interface_flux_x(
     setup = _scheme_setup(conserved_state, params, config, registered_variables)
     if face_field is None:
         face_field = 0.0
+    if fall is None and reads_velocity_fall(config):
+        raise ValueError("The configured scheme reads the velocity fall of the sweep (velocity_fall).")
 
     # 1. cell primitives
     V, B_x = _cell_primitives(conserved_state, setup)
@@ -1375,17 +1663,18 @@ def _interface_flux_x(
     bar = _interface_state(conserved_state, V, B_x, setup)
     rows, columns = _characteristic_basis(conserved_state, bar, setup, registered_variables)
 
-    # 3. face states
-    V_L, V_R = _face_states(V, bar, rows, columns, setup)
+    # 3. face states (smooth limiters: epsilon and MP bounds follow the shock sensor of the sweep)
+    V_L, V_R = _face_states(V, bar, rows, columns, _limiters(V.rho, fall, setup), setup)
 
     # 4. Riemann flux
     L = _flux_state(V_L, face_field, setup)
     R = _flux_state(V_R, face_field, setup)
     F_RS = _riemann_flux(L, R, face_field, setup)
 
-    # 5. cell-flux correction with the smoothness switch
+    # 5. cell-flux correction with the smoothness switch or the correction weight
     cell = _flux_state(V, B_x, setup)
-    F_c = _cell_flux_correction(F_RS, cell.F)
+    weight = _correction_weight(V.rho, fall) if setup.correction_ramp else None
+    F_c = _cell_flux_correction(F_RS, cell.F, weight)
 
     # 6. H-correction
     F_H = _h_correction(F_c, L.U, R.U, eta)
@@ -1474,11 +1763,126 @@ def transverse_compression(
     return eta
 
 
+def reads_velocity_fall(config: SimulationConfig) -> bool:
+    """
+    Whether the configured scheme reads the velocity falls of a stage: the
+    ramped correction weight or the smooth limiters. (The derivative of
+    ``ad_smooth_sibling`` forms the falls of the sibling itself.)
+    """
+    return config.solver_config.correction_ramp or config.solver_config.smooth_limiters
+
+
+def _velocity_fall_along(V: Primitives, B_x: FIELD_TYPE, a2, axis: int, setup: SchemeSetup) -> FIELD_TYPE:
+    """``velocity_fall`` along one axis from the cell primitives (state layout)."""
+    velocity, field = (V.vx, V.vy, V.vz), (B_x, V.By, V.Bz)
+    order = [0, 1, 2]
+    order[0], order[axis] = axis, 0
+    c_f, _ = _fast_speed(V.rho, *(field[k] for k in order), a2, setup)
+    c_f = jnp.broadcast_to(c_f, V.rho.shape)
+    v = velocity[axis]
+    phi = _floored_ratio(v - _at(v, 1, axis), jnp.minimum(c_f, _at(c_f, 1, axis)))
+    return jnp.maximum(phi, _at(phi, -1, axis))
+
+
+def velocity_fall(
+    conserved_state: STATE_TYPE,
+    params: SimulationParams,
+    config: SimulationConfig,
+    registered_variables: RegisteredVariables,
+) -> List[FIELD_TYPE]:
+    """
+    The shock sensor of the correction weight for every axis (eq. ``fall``):
+    the largest fall of the velocity along the axis from a cell to one of its
+    two neighbours along it, in fast speeds,
+
+        g_i = max(phi_{i-1/2}, phi_{i+1/2}),    phi_{i+1/2} = (v_i - v_{i+1}) / min(c_f,i, c_f,i+1),
+
+    v and c_f the velocity and the fast speed along the axis of the cells in
+    the flux call along it (``_cell_primitives``, ``_fast_speed`` with the
+    field in the order of the sweep layout). A fall is positive where the
+    flow converges along the axis.
+    """
+    setup = _scheme_setup(conserved_state, params, config, registered_variables)
+    V, B_x = _cell_primitives(conserved_state, setup)
+    a2 = _sound_speed_squared(V.rho, V.P, setup)
+    return [_velocity_fall_along(V, B_x, a2, axis, setup) for axis in range(setup.dimensionality)]
+
+
+def edge_limiter_sensors(
+    conserved_state: STATE_TYPE,
+    falls: List[FIELD_TYPE],
+    params: SimulationParams,
+    config: SimulationConfig,
+    registered_variables: RegisteredVariables,
+) -> List[FIELD_TYPE]:
+    """
+    The shock sensor sigma of the smooth limiters for the edge values of the
+    constrained transport, for every axis (``FDSolverConfig.smooth_limiters``):
+    at the half points i + 1/2 along the axis (stored at index i)
+
+        sigma = min(ramp(phi; 0.15, 0.3), ramp(r; 2, 4)),
+        phi = max_{m = i-3 .. i+4} g_m,    r = max_m rho_m / min_m rho_m,
+
+    g the velocity fall along the axis (``falls``, the result of
+    ``velocity_fall`` for this state) and rho the density of the cells, over
+    the eight cells of the two seventh-order stencils that meet at the half
+    point (``_flux_form_ct._weno7z_point_pair``). The ramps are those of
+    ``_limiter_sensor``; the sensor of an edge is not widened by a reach.
+    """
+    setup = _scheme_setup(conserved_state, params, config, registered_variables)
+    rho = jnp.maximum(conserved_state[setup.density_index], setup.minimum_density)
+    return [
+        _shock_sensor(
+            rho, fall, range(-3, 5), axis, LIMITER_FALL_ON, LIMITER_FALL_OFF, LIMITER_RATIO_ON, LIMITER_RATIO_OFF
+        )
+        for axis, fall in enumerate(falls)
+    ]
+
+
+def _sibling_sensors(
+    conserved_state: STATE_TYPE,
+    params: SimulationParams,
+    sibling: SimulationConfig,
+    registered_variables: RegisteredVariables,
+    axis: int,
+) -> Tuple[FIELD_TYPE, FIELD_TYPE]:
+    """
+    The two shock sensors the flux of the smooth sibling reads along ``axis``,
+    in the layout of the state: the velocity fall of the cells
+    (``velocity_fall``) and the sensor sigma of the smooth limiters at the
+    faces i + 1/2 along ``axis`` (``_limiter_sensor``), from the floored
+    density of the cells and the fall.
+    """
+    setup = _scheme_setup(conserved_state, params, sibling, registered_variables)
+    V, B_x = _cell_primitives(conserved_state, setup)
+    a2 = _sound_speed_squared(V.rho, V.P, setup)
+    fall = _velocity_fall_along(V, B_x, a2, axis, setup)
+    return fall, _limiter_sensor(V.rho, fall, axis)
+
+
+def sibling_adjoint_kernels_selected(conserved_state, config: SimulationConfig) -> bool:
+    """
+    Whether the reverse rule of the flux with ``FDSolverConfig.ad_smooth_sibling``
+    is the adjoint kernels of the sibling (``_interface_flux_vjp_pallas`` for
+    ``sibling_config``): the reverse mode with ``BackendConfig.pallas_adjoint``
+    where the forward kernels run, in the MHD form. Anything else takes the
+    transposed tangent of the sibling's array form.
+    """
+    return (
+        config.solver_config.ad_smooth_sibling
+        and config.differentiation_mode == BACKWARDS
+        and config.backend_config.pallas_adjoint
+        and config.mhd
+        and _riemann_flux_pallas_supported(conserved_state, config)
+    )
+
+
 def interface_flux(
     conserved_state: STATE_TYPE,
     face_field: FIELD_TYPE,
     reference_step: SCALAR,
     eta: FIELD_TYPE,
+    fall: Optional[FIELD_TYPE],
     params: SimulationParams,
     config: SimulationConfig,
     registered_variables: RegisteredVariables,
@@ -1488,12 +1892,22 @@ def interface_flux(
     The guarded flux at the faces along ``axis`` (index i holds the face
     i + 1/2 along ``axis``), in the layout of the state.
 
+    With ``FDSolverConfig.ad_smooth_sibling`` the values are those of the
+    configured scheme (the kernels where they run, else the array form) and
+    the derivative is the one of the smooth sibling at the same arguments
+    (``_straight_through.py``): the tangent of the sibling's array form, or in
+    the reverse mode with ``BackendConfig.pallas_adjoint`` the sibling's
+    adjoint kernels (``sibling_adjoint_kernels_selected``). The sibling forms
+    its velocity fall and its limiter sensor from the state itself.
+
     Args:
         conserved_state: The conserved state.
         face_field: The face-centred field component along ``axis`` (None in
             the hydrodynamic form).
         reference_step: 1 / ``maximum_signal_speed`` of this axis.
         eta: The entry of ``transverse_compression`` for this axis.
+        fall: The entry of ``velocity_fall`` for this axis; None where the
+            configured scheme reads none (``reads_velocity_fall``).
         params: The simulation parameters.
         config: The simulation configuration.
         registered_variables: The registered variables.
@@ -1503,44 +1917,103 @@ def interface_flux(
         The flux, shaped like the state.
     """
     setup = _scheme_setup(conserved_state, params, config, registered_variables)
+    straight_through = config.solver_config.ad_smooth_sibling
+    sibling = sibling_config(config) if straight_through else None
 
-    def native_branch(state, field, step, compression, parameters):
+    def array_form(scheme: SimulationConfig, state, field, step, compression, sensor, parameters):
         flux = _interface_flux_x(
             _sweep_layout(state, axis, setup),
             None if field is None else jnp.swapaxes(field, 0, axis),
             step,
             jnp.swapaxes(compression, 0, axis),
+            None if sensor is None else jnp.swapaxes(sensor, 0, axis),
             parameters,
-            config,
+            scheme,
             registered_variables,
         )
         return _sweep_layout(flux, axis, setup)
 
-    primals = (conserved_state, face_field, reference_step, eta, params)
-    if _riemann_flux_pallas_supported(conserved_state, config):
+    def native_branch(state, field, step, compression, sensor, parameters):
+        return array_form(config, state, field, step, compression, sensor, parameters)
 
-        def pallas_branch(state, field, step, compression, parameters):
-            if setup.dimensionality < 3:
-                # the kernels tile three dimensions: a 1D or 2D grid is a layer of one cell across
-                layer = (1,) * (3 - setup.dimensionality)
-                flux = _interface_flux_pallas(
-                    state.reshape(state.shape + layer), field, step, compression.reshape(compression.shape + layer),
-                    parameters, config, registered_variables, axis=axis,
-                )
-                return flux.reshape(state.shape)
-            return _interface_flux_pallas(
-                state, field, step, compression, parameters, config, registered_variables, axis=axis
+    def sibling_branch(state, field, step, compression, sensor, parameters):
+        # the sibling's flux in the array form; the fall of the configured scheme (``sensor``) is not read
+        sibling_fall, _ = _sibling_sensors(state, parameters, sibling, registered_variables, axis)
+        return array_form(sibling, state, field, step, compression, sibling_fall, parameters)
+
+    primals = (conserved_state, face_field, reference_step, eta, fall, params)
+    if not _riemann_flux_pallas_supported(conserved_state, config):
+        if straight_through:
+            return with_derivative_of_sibling(primals, scheme=native_branch, sibling=sibling_branch)
+        return native_branch(*primals)
+    # the kernels tile three dimensions: a 1D or 2D grid is a layer of one cell across
+    layer = (1,) * (3 - setup.dimensionality)
+
+    def layered(field):
+        return None if field is None else field.reshape(field.shape + layer)
+
+    def pallas_branch(state, field, step, compression, sensor, parameters):
+        flux = _interface_flux_pallas(
+            layered(state), field, step, layered(compression), layered(sensor), parameters, config,
+            registered_variables, axis=axis,
+        )
+        return flux.reshape(state.shape)
+
+    def zero_like(field):
+        return None if field is None else jnp.zeros_like(field)
+
+    def pallas_backward(inputs, parameters, flux_cotangent):
+        """
+        The cotangents of (state, face field, reference step, eta, fall) from
+        the adjoint kernels (``params`` are constants of the derivative): of
+        the configured scheme or, with ``ad_smooth_sibling``, of the sibling,
+        whose two sensors are formed here in the array form and whose
+        cotangents go back to the state through it.
+        """
+        state, field, step, compression, sensor = inputs
+        scheme, sigma, sensors_vjp = config, None, None
+        if straight_through:
+            scheme = sibling
+            (sensor, sigma), sensors_vjp = jax.vjp(
+                lambda q: _sibling_sensors(q, parameters, sibling, registered_variables, axis), state
             )
+        state_bar, field_bar, step_bar, compression_bar, sensor_bar, sigma_bar = _interface_flux_vjp_pallas(
+            layered(state), field, step, layered(compression), layered(sensor), layered(sigma),
+            layered(flux_cotangent), parameters, scheme, registered_variables, axis=axis,
+        )
+        state_bar = state_bar.reshape(state.shape)
+        if straight_through:
+            cells = state.shape[1:]
+            (sensors_state_bar,) = sensors_vjp((sensor_bar.reshape(cells), sigma_bar.reshape(cells)))
+            state_bar = state_bar + sensors_state_bar
+        if straight_through or sensor_bar is None:
+            # a fall the scheme of the kernels does not read (the sibling forms its own from the state)
+            sensor_bar = zero_like(inputs[4])
+        else:
+            sensor_bar = sensor_bar.reshape(inputs[4].shape)
+        return state_bar, field_bar, step_bar, compression_bar.reshape(compression.shape), sensor_bar
 
-        # the kernels compute the values, a derivative takes the array form
-        return diffable_pallas_call_n(primals, pallas_branch=pallas_branch, native_branch=native_branch)
-    return native_branch(*primals)
+    backward = config.differentiation_mode == BACKWARDS and config.backend_config.pallas_adjoint
+    if backward and (not straight_through or sibling_adjoint_kernels_selected(conserved_state, config)):
+        # reverse mode through the adjoint kernels
+        return pallas_vjp_call(
+            primals[:5],
+            params,
+            pallas_forward=lambda inputs, parameters: pallas_branch(*inputs, parameters),
+            pallas_backward=pallas_backward,
+        )
+    if straight_through:
+        # the kernels compute the values, the derivative is the one of the sibling's array form
+        return with_derivative_of_sibling(primals, scheme=pallas_branch, sibling=sibling_branch)
+    # the kernels compute the values, a derivative takes the array form
+    return diffable_pallas_call_n(primals, pallas_branch=pallas_branch, native_branch=native_branch)
 
 
 # The kernel module is the compiled form of this module and is imported at the
 # bottom, as everywhere in the package.
-from astronomix._pallas_helpers import diffable_pallas_call_n  # noqa: E402
+from astronomix._pallas_helpers import diffable_pallas_call_n, pallas_vjp_call  # noqa: E402
 from astronomix._finite_difference._interface_fluxes._riemann_flux_pallas import (  # noqa: E402
     _interface_flux_pallas,
+    _interface_flux_vjp_pallas,
     _riemann_flux_pallas_supported,
 )
