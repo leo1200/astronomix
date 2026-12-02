@@ -1,19 +1,25 @@
 """3D linear sound-wave convergence — paper figure (``sound_wave3D_convergence.svg``).
 
-Runs the L1-convergence + runtime sweep over N = 8..128 for the pure-hydro
-methods-paper configurations against the analytic linear sound-wave solution:
+Runs the L1-convergence + runtime sweep over N = 8..128 (grid 2N x N x N) for
+the two schemes of the paper in their standard hydrodynamic configuration
+against the analytic linear sound-wave solution, in double precision:
 
-    FV (JAX), FV (Pallas)     the VL2 finite-volume scheme (AthenaPK's
-                              van Leer predictor-corrector, PLM with van Leer
-                              slopes, HLLC), C_cfl = 0.3 as AthenaPK in 3D
-    FD (JAX), FD (Pallas)     the finite-difference scheme with WENO-Z
-                              weights, C_cfl = 1.5
+    VL2-FV    the finite-volume scheme of AthenaPK (preset ``ATHENAPK_VL2``
+              with the HLLC Riemann solver: van Leer predictor-corrector, PLM
+              with van Leer slopes), C_cfl = 0.3 as AthenaPK in 3D
+    R5-FD     the fifth-order finite-difference scheme with a Riemann solver
+              (preset ``FD_RIEMANN_IDEAL_GAS``: HLLC flux with bounded outer
+              speeds, SSPRK(5,4)), C_cfl = 1.0
 
 and writes
 
     figures/sound_wave3D_convergence.svg   (average L1 error vs N, paper figure,
                                             in the common style of the paper)
     figures/sound_wave3D_runtime.svg        (error/runtime diagnostics)
+
+Both schemes run on the default backend. The compiled Pallas kernels of R5-FD
+exist in single precision only, so in this double-precision test R5-FD runs
+its array form; its runtimes here are not those of the kernels.
 
 The fast correctness version (single low resolution) lives in
 ``pytests/hydrodynamics/test_sound_wave_3d.py``; this script is the full sweep that
@@ -23,6 +29,10 @@ produces the paper figure. It reuses the shared benchmark harness in
     PYTHONPATH=$(git rev-parse --show-toplevel) python examples/scripts/forward/hydro/sound_wave_convergence.py
 
 ``--plot-only`` redraws the figures from the cached per-benchmark NPZs.
+``--amplitude EPS`` runs the sweep with the wave amplitude ``EPS`` instead of
+the 1e-6 of the paper figure and only prints the errors and orders (cached
+under its own name); it shows how the error floor of the nonlinear terms
+depends on the amplitude.
 """
 
 # ==== GPU selection ====
@@ -34,6 +44,7 @@ if "--plot-only" not in _sys.argv:
 # =======================
 
 # general
+import functools
 import math
 import sys
 from pathlib import Path
@@ -54,15 +65,15 @@ jax.config.update("jax_enable_x64", True)
 
 # astronomix constants
 from astronomix import (
+    FINITE_DIFFERENCE,
     FINITE_VOLUME,
     HLLC,
-    NATIVE_JAX,
-    PALLAS,
-    VL2,
+)
+from astronomix.option_classes.presets import (
+    ATHENAPK_VL2,
+    FD_RIEMANN_IDEAL_GAS,
 )
 from astronomix.plotting_helpers.paper_style import (
-    FD_COLOR,
-    FV_COLOR,
     GUIDE_COLOR,
     SINGLE_PANEL_WIDTH,
     TWO_COLUMN,
@@ -73,19 +84,26 @@ from astronomix.plotting_helpers.paper_style import (
 from astronomix import (
     SimulationConfig,
     SnapshotSettings,
-    BackendConfig,
-    FVSolverConfig,
-    FDSolverConfig,
 )
 from astronomix.option_classes.simulation_config import StaticFloatVector
 
 # astronomix functions
 from astronomix.plotting_helpers.paper_style import (
+    figure_legend,
     use_paper_style,
 )
 from astronomix.test_setups.hydrodynamics.sound_wave3D import (
+    SoundWave3DSettings,
     setup_sound_wave,
     sound_wave_solution,
+)
+
+# shared figure helpers
+from _common import (
+    R5FD_COLOR,
+    R5FD_LABEL,
+    VL2FV_COLOR,
+    VL2FV_LABEL,
 )
 
 
@@ -111,8 +129,20 @@ FIG_DIR = str(_HERE / "figures")
 # The resolution sweep for the convergence figure.
 N_VALUES = [8, 16, 32, 64, 128]
 
-# Options shared by every benchmark configuration; only the backend, solver
-# mode and CFL number differ between them.
+# The wave amplitude of the paper figure, and the one of this run
+# (``--amplitude EPS``).
+PAPER_AMPLITUDE = 1.0e-6
+if "--amplitude" in sys.argv:
+    AMPLITUDE = float(sys.argv[sys.argv.index("--amplitude") + 1])
+else:
+    AMPLITUDE = PAPER_AMPLITUDE
+IS_PAPER_RUN = AMPLITUDE == PAPER_AMPLITUDE
+# The name of the sweep in the cache and overview-figure file names.
+SWEEP_NAME = "sound_wave3D" if IS_PAPER_RUN else f"sound_wave3D_eps{AMPLITUDE:.0e}"
+WAVE_SETTINGS = SoundWave3DSettings(eps=AMPLITUDE)
+
+# Options shared by both benchmark configurations; only the scheme and the CFL
+# number differ between them.
 _common_kwargs = dict(
     box_size=StaticFloatVector(3.0, 1.5, 1.5),
     mhd=False,
@@ -124,54 +154,27 @@ _common_kwargs = dict(
     snapshot_settings=SnapshotSettings(return_final_state=True),
 )
 
-# The finite-volume scheme is AthenaPK's VL2 with its default hydrodynamics
-# Riemann solver; C_cfl = 0.3 is the value AthenaPK uses in 3D.
-_finite_volume_kwargs = dict(
-    solver_mode=FINITE_VOLUME,
-    solver_config=FVSolverConfig(time_integrator=VL2, riemann_solver=HLLC),
-    **_common_kwargs,
-)
-
-# The finite-difference scheme with WENO-Z weights. The smooth wave needs no
-# positivity preservation; it runs at C_cfl = 1.5, well inside the linear
-# stability limit of SSPRK4.
-_finite_difference_kwargs = dict(
-    solver_config=FDSolverConfig(weno_z=True),
-    **_common_kwargs,
-)
-
 BENCHMARKS = [
+    # VL2-FV: AthenaPK's VL2 with its default hydrodynamics Riemann solver;
+    # C_cfl = 0.3 is the value AthenaPK uses in 3D.
     BenchmarkSpec(
-        label="FV (JAX)",
+        label=VL2FV_LABEL,
         base_config=SimulationConfig(
-            backend_config=BackendConfig(backend=NATIVE_JAX),
-            **_finite_volume_kwargs,
+            solver_mode=FINITE_VOLUME,
+            solver_config=ATHENAPK_VL2._replace(riemann_solver=HLLC),
+            **_common_kwargs,
         ),
         cfl=0.3,
     ),
+    # R5-FD at its standard C_cfl = 1.0.
     BenchmarkSpec(
-        label="FV (Pallas)",
+        label=R5FD_LABEL,
         base_config=SimulationConfig(
-            backend_config=BackendConfig(backend=PALLAS),
-            **_finite_volume_kwargs,
+            solver_mode=FINITE_DIFFERENCE,
+            solver_config=FD_RIEMANN_IDEAL_GAS,
+            **_common_kwargs,
         ),
-        cfl=0.3,
-    ),
-    BenchmarkSpec(
-        label="FD (JAX)",
-        base_config=SimulationConfig(
-            backend_config=BackendConfig(backend=NATIVE_JAX),
-            **_finite_difference_kwargs,
-        ),
-        cfl=1.5,
-    ),
-    BenchmarkSpec(
-        label="FD (Pallas)",
-        base_config=SimulationConfig(
-            backend_config=BackendConfig(backend=PALLAS),
-            **_finite_difference_kwargs,
-        ),
-        cfl=1.5,
+        cfl=1.0,
     ),
 ]
 
@@ -189,8 +192,9 @@ def _error_indices(registered_variables):
 
 def print_convergence_orders(results, N_values):
     """
-    Print the measured convergence order of every benchmark between successive
-    resolutions, ``log(L1(N) / L1(2N)) / log 2``.
+    Print the errors, the measured convergence order between successive
+    resolutions, ``log(L1(N) / L1(2N)) / log 2``, the steps and the runtimes
+    of every benchmark.
 
     Args:
         results: The sweep results keyed by benchmark label, as returned by
@@ -205,28 +209,30 @@ def print_convergence_orders(results, N_values):
             for index in range(len(N_values) - 1)
         ]
         formatted_orders = ", ".join(f"{order:.2f}" for order in orders)
+        formatted_errors = ", ".join(f"{error:.3e}" for error in errors)
+        formatted_steps = ", ".join(str(int(steps)) for steps in record["iterations"])
+        formatted_runtimes = ", ".join(f"{runtime:.2f}" for runtime in record["runtime"])
         print(
-            f"[sound_wave3D] {label}: orders {formatted_orders}; "
-            f"L1(N={N_values[-1]}) = {errors[-1]:.3e}"
+            f"[{SWEEP_NAME}] {label}, amplitude {AMPLITUDE:.0e}: L1 errors {formatted_errors}; "
+            f"orders {formatted_orders}; steps {formatted_steps}; "
+            f"runtimes [s] {formatted_runtimes}"
         )
 
 
 def plot_paper_figure(results):
     """
-    Draw the paper figure: the average L1 error of the Pallas runs of both
-    schemes against N, with second- and fifth-order guide lines. The native-JAX
-    runs compute the same solution (the paper states the agreement of the
-    backends once) and are not drawn.
+    Draw the paper figure: the average L1 error of both schemes against N,
+    with second- and fifth-order guide lines.
 
     Args:
         results: The sweep results keyed by benchmark label.
     """
     use_paper_style()
-    figure, axis = plt.subplots(figsize=(SINGLE_PANEL_WIDTH, 2.9), layout="constrained")
+    figure, axis = plt.subplots(figsize=(SINGLE_PANEL_WIDTH, 3.1), layout="constrained")
 
     curve_styles = {
-        "FD (Pallas)": dict(color=FD_COLOR, marker="o", label="FD (WENO-Z)"),
-        "FV (Pallas)": dict(color=FV_COLOR, marker="s", label="FV (VL2)"),
+        VL2FV_LABEL: dict(color=VL2FV_COLOR, marker="s", label=VL2FV_LABEL),
+        R5FD_LABEL: dict(color=R5FD_COLOR, marker="o", label=R5FD_LABEL),
     }
     for label, style in curve_styles.items():
         axis.loglog(N_VALUES, results[label]["l1"], **style)
@@ -234,8 +240,8 @@ def plot_paper_figure(results):
     # The guide lines start at the coarsest-grid error of the scheme whose
     # order they show.
     resolutions = np.array(N_VALUES, dtype=float)
-    second_order_start = results["FV (Pallas)"]["l1"][0]
-    fifth_order_start = results["FD (Pallas)"]["l1"][0]
+    second_order_start = results[VL2FV_LABEL]["l1"][0]
+    fifth_order_start = results[R5FD_LABEL]["l1"][0]
     axis.loglog(
         resolutions,
         second_order_start * (resolutions / resolutions[0]) ** -2.0,
@@ -259,10 +265,12 @@ def plot_paper_figure(results):
     axis.xaxis.set_minor_locator(ticker.NullLocator())
     axis.set_xlabel(r"$N$ (grid $2N \times N \times N$)")
     axis.set_ylabel(r"average $L_1$ error")
-    axis.legend(loc="lower left", ncols=2)
+    figure_legend(figure, ncols=2)
 
     Path(FIG_DIR).mkdir(parents=True, exist_ok=True)
-    figure.savefig(layout_path(Path(FIG_DIR) / "sound_wave3D_convergence.svg"))
+    out = layout_path(Path(FIG_DIR) / "sound_wave3D_convergence.svg")
+    figure.savefig(out)
+    figure.savefig(out.with_suffix(".png"))
     plt.close(figure)
 
 
@@ -270,7 +278,7 @@ def load_results():
     """Return the cached sweep results of every benchmark, keyed by label."""
     results = {}
     for spec in BENCHMARKS:
-        cached = np.load(Path(DATA_DIR) / f"sound_wave3D_convergence_{_slug(spec.label)}.npz")
+        cached = np.load(Path(DATA_DIR) / f"{SWEEP_NAME}_convergence_{_slug(spec.label)}.npz")
         results[spec.label] = {
             "N": list(cached["N_values"]),
             "l1": list(cached["l1_errors"]),
@@ -288,23 +296,25 @@ if __name__ == "__main__" and "--plot-only" in sys.argv:
         plot_convergence_and_runtime(
             results,
             N_VALUES,
-            name="sound_wave3D",
+            name=SWEEP_NAME,
             title="3D linear sound wave",
             figure_dir=FIG_DIR,
         )
-    plot_paper_figure(results)
+    if IS_PAPER_RUN:
+        plot_paper_figure(results)
     print_convergence_orders(results, N_VALUES)
 elif __name__ == "__main__":
     results = run_convergence_and_runtime(
         BENCHMARKS,
         N_values=N_VALUES,
-        setup_fn=setup_sound_wave,
-        analytic_fn=sound_wave_solution,
+        setup_fn=functools.partial(setup_sound_wave, settings=WAVE_SETTINGS),
+        analytic_fn=functools.partial(sound_wave_solution, settings=WAVE_SETTINGS),
         error_var_indices_fn=_error_indices,
-        name="sound_wave3D",
+        name=SWEEP_NAME,
         title="3D linear sound wave",
         data_dir=DATA_DIR,
         figure_dir=FIG_DIR,
     )
-    plot_paper_figure(results)
+    if IS_PAPER_RUN:
+        plot_paper_figure(results)
     print_convergence_orders(results, N_VALUES)

@@ -1,18 +1,26 @@
-"""Orszag-Tang vortex (2D MHD) — paper figure.
+"""Orszag-Tang vortex (2D MHD) — paper figure (``orszag_tang.svg``).
 
-Left panel:  finite-difference density at t = 3.0 on 1024^2 cells.
-Right panel: density profile along the cut y = 0.625 pi for the
-             finite-volume and finite-difference schemes at 200^2 against the
-             finite-difference 1024^2 result.
+Left panel:  density of R5-FD at t = 3.0 on 1024^2 cells.
+Right panel: density profile along the cut y = 0.625 pi for VL2-FV and R5-FD
+             at 200^2 against the R5-FD 1024^2 result.
 
-The finite-volume scheme is AthenaPK's VL2 (van Leer predictor-corrector, PLM
-with van Leer slopes, HLLD, GLM divergence cleaning); the finite-difference
-scheme uses WENO-Z weights (no positivity-preserving WENO). Both run at
-C_cfl = 0.4 in a periodic box of size 2 pi (Pang & Wu 2024, Example 5.2).
-The finite-difference scheme also runs in the setup of the supersonic
-turbulence (positivity-preserving WENO, upwind dissipation of the CT edge EMFs
-at the default strength, C_cfl = 0.75) at both resolutions; its 200^2 cut is
-drawn, and its deviations from the plain finite-difference runs are printed.
+Both schemes run in their standard configuration, in double precision, in a
+periodic box of size 2 pi (Pang & Wu 2024, Example 5.2):
+
+    VL2-FV    the finite-volume scheme of AthenaPK (preset ``ATHENAPK_VL2``:
+              van Leer predictor-corrector, PLM with van Leer slopes, HLLD,
+              GLM divergence cleaning, first-order flux correction) on the 2D
+              grid at C_cfl = 0.4, AthenaPK's value for this problem
+    R5-FD     the fifth-order finite-difference scheme with a Riemann solver
+              (preset ``FD_RIEMANN_IDEAL_GAS``), C_cfl = 1.0
+
+R5-FD serves MHD in three dimensions only, so it runs the problem on a grid
+of N x N x 4 cells with a periodic third axis of four cell widths, on which
+the initial condition does not depend. The script stores the first layer and
+prints how far the other layers deviate from it at the end (the solution
+stays independent of the third axis). The compiled kernels of R5-FD exist in
+single precision only; in this double-precision test it runs its array form.
+
 Final states are cached under ``data/`` so the figure can be re-styled
 without re-running.
 
@@ -24,6 +32,9 @@ from autocvd import autocvd
 autocvd(num_gpus=1)
 # ruff: noqa: E402
 # =======================
+
+# general
+import time
 
 # jax
 import jax
@@ -40,14 +51,16 @@ import matplotlib.pyplot as plt
 from astronomix import (
     FINITE_VOLUME,
     FINITE_DIFFERENCE,
-    HLLD,
     PALLAS,
     PERIODIC_BOUNDARY,
-    VL2,
+)
+from astronomix.option_classes.presets import (
+    ATHENAPK_VL2,
+    FD_RIEMANN_IDEAL_GAS,
 )
 from astronomix.plotting_helpers.paper_style import (
-    REFERENCE_COLOR,
     TEXT_WIDTH,
+    layout_path,
 )
 
 # astronomix containers
@@ -57,8 +70,11 @@ from astronomix import (
     BoundarySettings,
     BoundarySettings1D,
     BackendConfig,
-    FDSolverConfig,
-    FVSolverConfig,
+    SnapshotSettings,
+)
+from astronomix.option_classes.simulation_config import (
+    StaticFloatVector,
+    StaticIntVector,
 )
 
 # astronomix functions
@@ -79,8 +95,11 @@ from astronomix.plotting_helpers.paper_style import (
 from _common import DATA_DIR
 from _common import FIG_DIR
 from _common import rerun_requested
-from _common import FD_COLOR
-from _common import FV_COLOR
+from _common import R5FD_COLOR
+from _common import R5FD_LABEL
+from _common import REFERENCE_COLOR
+from _common import VL2FV_COLOR
+from _common import VL2FV_LABEL
 
 
 GAMMA = 5.0 / 3.0
@@ -90,47 +109,44 @@ RES_HIGH = 1024
 T_END = 3.0
 Y_CUT = 0.625 * np.pi
 
-# Both schemes run at the C_cfl = 0.4 of this test (also AthenaPK's value for
-# its 2D Orszag-Tang problem).
-C_CFL = 0.4
+# VL2-FV runs at the C_cfl = 0.4 of AthenaPK's 2D Orszag-Tang problem, R5-FD
+# at its standard C_cfl = 1.0.
+FINITE_VOLUME_CFL = 0.4
+FINITE_DIFFERENCE_CFL = 1.0
 
-FD_LABEL = "FD (WENO-Z)"
-FD_TURBULENCE_LABEL = "FD (WENO-Z + PP + upwind EMF)"
+# R5-FD serves MHD in three dimensions only: the number of cells of its
+# periodic third axis (of the same cell width as the other two).
+THIN_AXIS_CELLS = 4
 
-#: C_cfl of the turbulence setup, the bound of the positivity proof.
-C_CFL_TURBULENCE = 0.75
-FV_LABEL = "FV (VL2, HLLD)"
+#: The runs of the figure: cache label, legend label, solver mode.
+VL2FV_RUN = ("vl2fv", VL2FV_LABEL, FINITE_VOLUME)
+R5FD_RUN = ("r5fd", R5FD_LABEL, FINITE_DIFFERENCE)
 
-PERIODIC_2D = BoundarySettings(
-    BoundarySettings1D(PERIODIC_BOUNDARY, PERIODIC_BOUNDARY),
-    BoundarySettings1D(PERIODIC_BOUNDARY, PERIODIC_BOUNDARY),
-)
+PERIODIC_AXIS = BoundarySettings1D(PERIODIC_BOUNDARY, PERIODIC_BOUNDARY)
+PERIODIC_2D = BoundarySettings(PERIODIC_AXIS, PERIODIC_AXIS)
+PERIODIC_3D = BoundarySettings(PERIODIC_AXIS, PERIODIC_AXIS, PERIODIC_AXIS)
 
 
-def make_config(solver_mode, num_cells, turbulence_setup=False):
+def make_config(solver_mode, num_cells):
     """Build the Orszag-Tang configuration of one scheme.
 
     Args:
-        solver_mode: The solver mode (FINITE_VOLUME or FINITE_DIFFERENCE).
+        solver_mode: The solver mode (FINITE_VOLUME: VL2-FV on the 2D grid;
+            FINITE_DIFFERENCE: R5-FD on N x N x ``THIN_AXIS_CELLS`` cells).
         num_cells: The per-dimension resolution of the square grid.
-        turbulence_setup: Finite difference only: add the positivity-preserving
-            WENO and the upwind EMF dissipation (the supersonic turbulence
-            setup).
 
     Returns:
         The (not yet finalized) simulation configuration.
     """
-    # The Pallas block must divide the grid; (8, 8, 1) divides both 200 and
-    # 1024. The finite-difference MHD kernels are three-dimensional only, so
-    # the 2D finite-difference run computes its fluxes natively.
+    # The Pallas block must divide the grid; (8, 8, 1) divides 200 and 1024
+    # and any third axis.
     common_settings = dict(
         mhd=True,
         solver_mode=solver_mode,
-        dimensionality=2,
-        box_size=BOX_SIZE,
-        num_cells=num_cells,
         progress_bar=True,
-        boundary_settings=PERIODIC_2D,
+        print_elapsed_time=True,
+        return_snapshots=True,
+        snapshot_settings=SnapshotSettings(return_final_state=True),
         backend_config=BackendConfig(
             backend=PALLAS,
             pallas_block_shape=(8, 8, 1),
@@ -138,20 +154,24 @@ def make_config(solver_mode, num_cells, turbulence_setup=False):
     )
     if solver_mode == FINITE_DIFFERENCE:
         return SimulationConfig(
-            solver_config=FDSolverConfig(
-                weno_z=True,
-                weno_positivity_preserving=turbulence_setup,
-                ct_upwind_dissipation=turbulence_setup,
-            ),
+            solver_config=FD_RIEMANN_IDEAL_GAS,
+            dimensionality=3,
+            box_size=StaticFloatVector(BOX_SIZE, BOX_SIZE, THIN_AXIS_CELLS * BOX_SIZE / num_cells),
+            num_cells=StaticIntVector(num_cells, num_cells, THIN_AXIS_CELLS),
+            boundary_settings=PERIODIC_3D,
             **common_settings,
         )
     return SimulationConfig(
-        solver_config=FVSolverConfig(time_integrator=VL2, riemann_solver=HLLD),
+        solver_config=ATHENAPK_VL2,
+        dimensionality=2,
+        box_size=BOX_SIZE,
+        num_cells=num_cells,
+        boundary_settings=PERIODIC_2D,
         **common_settings,
     )
 
 
-def simulate(solver_mode, num_cells, turbulence_setup=False):
+def simulate(solver_mode, num_cells):
     """Run the Orszag-Tang vortex at ``num_cells``^2 with the given solver.
 
     Sets up the standard Orszag-Tang initial condition in a periodic box of
@@ -160,14 +180,17 @@ def simulate(solver_mode, num_cells, turbulence_setup=False):
     Args:
         solver_mode: The solver mode (FINITE_VOLUME or FINITE_DIFFERENCE).
         num_cells: The per-dimension resolution of the square grid.
-        turbulence_setup: See ``make_config``.
 
     Returns:
-        A tuple ``(density, x)`` of the final density field and the 1D cell-
-        centre coordinate array, both as numpy arrays.
+        A dictionary with the final density on the 2D grid (``density``, for
+        R5-FD the first layer of the third axis), the 1D cell-centre
+        coordinates ``x``, the largest deviation of any layer of the third
+        axis from the first one over all variables (``layer_deviation``, zero
+        for the 2D run) and the run statistics.
     """
-    config = make_config(solver_mode, num_cells, turbulence_setup)
+    config = make_config(solver_mode, num_cells)
     registered_variables = get_registered_variables(config)
+    is_finite_difference = solver_mode == FINITE_DIFFERENCE
 
     # -------------------------------------------------------------
     # ============= ↓ Orszag-Tang initial condition ↓ ============
@@ -175,12 +198,19 @@ def simulate(solver_mode, num_cells, turbulence_setup=False):
 
     dx = BOX_SIZE / num_cells
     x = jnp.linspace(dx / 2, BOX_SIZE - dx / 2, num_cells)
-    X, Y = jnp.meshgrid(x, x, indexing="ij")
+    if is_finite_difference:
+        # the initial condition does not depend on the third axis
+        z = dx * (jnp.arange(THIN_AXIS_CELLS) + 0.5)
+        X, Y, _ = jnp.meshgrid(x, x, z, indexing="ij")
+    else:
+        X, Y = jnp.meshgrid(x, x, indexing="ij")
 
     rho = jnp.ones_like(X) * GAMMA**2
     P = jnp.ones_like(X) * GAMMA
     V_x = -jnp.sin(Y)
     V_y = jnp.sin(X)
+    # the 2D state of VL2-FV takes no velocity along the third axis
+    V_z = jnp.zeros_like(X) if is_finite_difference else None
     B_x = -jnp.sin(Y)
     B_y = jnp.sin(2 * X)
     B_z = jnp.zeros_like(X)
@@ -188,7 +218,7 @@ def simulate(solver_mode, num_cells, turbulence_setup=False):
     # The finite-difference (constrained-transport) solver additionally needs
     # the staggered interface magnetic fields; the finite-volume VL2 scheme
     # keeps cell-centred fields and cleans their divergence (GLM).
-    if solver_mode == FINITE_DIFFERENCE:
+    if is_finite_difference:
         bxb, byb, bzb = initialize_interface_fields(
             B_x,
             B_y,
@@ -204,6 +234,7 @@ def simulate(solver_mode, num_cells, turbulence_setup=False):
         density=rho,
         velocity_x=V_x,
         velocity_y=V_y,
+        velocity_z=V_z,
         magnetic_field_x=B_x,
         magnetic_field_y=B_y,
         magnetic_field_z=B_z,
@@ -214,9 +245,10 @@ def simulate(solver_mode, num_cells, turbulence_setup=False):
     )
 
     config = finalize_config(config, initial_state.shape)
+    C_cfl = FINITE_DIFFERENCE_CFL if is_finite_difference else FINITE_VOLUME_CFL
     params = SimulationParams(
         t_end=T_END,
-        C_cfl=C_CFL_TURBULENCE if turbulence_setup else C_CFL,
+        C_cfl=C_cfl,
         gamma=GAMMA,
     )
 
@@ -224,14 +256,32 @@ def simulate(solver_mode, num_cells, turbulence_setup=False):
     # ============= ↑ Orszag-Tang initial condition ↑ ============
     # -------------------------------------------------------------
 
-    final_state = time_integration(initial_state, config, params, registered_variables)
+    start = time.perf_counter()
+    integration = time_integration(initial_state, config, params, registered_variables)
+    final_state = jax.block_until_ready(integration.final_state)
+    wall_time = time.perf_counter() - start
+
+    if is_finite_difference:
+        # how far the layers of the third axis deviate from the first one
+        layer_deviation = float(jnp.max(jnp.abs(final_state - final_state[..., :1])))
+        final_state = final_state[..., 0]
+    else:
+        layer_deviation = 0.0
     density = final_state[registered_variables.density_index]
-    print(
-        f"  min density {float(jnp.min(density)):.3e}, "
-        f"min pressure {float(jnp.min(final_state[registered_variables.pressure_index])):.3e}, "
-        f"finite: {bool(jnp.all(jnp.isfinite(final_state)))}"
+    pressure = final_state[registered_variables.pressure_index]
+    return dict(
+        density=np.asarray(density),
+        x=np.asarray(x),
+        layer_deviation=layer_deviation,
+        minimum_density=float(jnp.min(density)),
+        minimum_pressure=float(jnp.min(pressure)),
+        all_finite=bool(jnp.all(jnp.isfinite(final_state))),
+        num_iterations=int(integration.num_iterations),
+        runtime=float(integration.runtime),
+        wall_time=wall_time,
+        C_cfl=C_cfl,
+        precision=str(final_state.dtype),
     )
-    return np.asarray(density), np.asarray(x)
 
 
 def cache_path(name, num_cells):
@@ -239,39 +289,45 @@ def cache_path(name, num_cells):
     return DATA_DIR / f"orszag_tang_{name}_{num_cells}.npz"
 
 
-def get_run(name, solver_mode, num_cells, rerun, turbulence_setup=False):
-    """Return an Orszag-Tang run's final density, from cache or by (re-)running.
+def get_run(run, num_cells, rerun):
+    """Return an Orszag-Tang run, from cache or by (re-)running, and print its statistics.
 
     Args:
-        name: The short cache label for this run (e.g. ``"fd"``, ``"fv_vl2"``).
-        solver_mode: The solver mode used for the run.
+        run: The run (cache label, legend label, solver mode), ``VL2FV_RUN``
+            or ``R5FD_RUN``.
         num_cells: The per-dimension resolution of the run.
         rerun: When True, ignore any cache and re-run the simulation.
-        turbulence_setup: See ``make_config``.
 
     Returns:
         A tuple ``(density, x)`` of the final density field and coordinate
         array.
     """
+    name, label, solver_mode = run
     path = cache_path(name, num_cells)
-    if path.exists() and not rerun:
-        cached = np.load(path)
-        return cached["density"], cached["x"]
-    print(f"running Orszag-Tang {name} at {num_cells}^2 ...")
-    density, x = simulate(solver_mode, num_cells, turbulence_setup)
-    np.savez(path, density=density, x=x)
-    print(f"  cached -> {path}")
-    return density, x
+    if not path.exists() or rerun:
+        print(f"running Orszag-Tang {name} at {num_cells}^2 ...")
+        np.savez(path, **simulate(solver_mode, num_cells))
+        print(f"  cached -> {path}")
+    cached = np.load(path)
+    grid = f"{num_cells}^2" if solver_mode == FINITE_VOLUME else f"{num_cells}^2 x {THIN_AXIS_CELLS}"
+    print(
+        f"{label} at {grid}: C_cfl {float(cached['C_cfl']):.1f}, {int(cached['num_iterations'])} steps, "
+        f"time loop {float(cached['runtime']):.1f} s, wall time with compilation "
+        f"{float(cached['wall_time']):.1f} s, {cached['precision']}; "
+        f"min density {float(cached['minimum_density']):.4f}, "
+        f"min pressure {float(cached['minimum_pressure']):.4f}, finite {bool(cached['all_finite'])}, "
+        f"largest deviation between the layers of the third axis {float(cached['layer_deviation']):.3e}"
+    )
+    return cached["density"], cached["x"]
 
 
 def plot(rerun):
     """Render the Orszag-Tang two-panel figure.
 
-    The left panel shows the high-resolution finite-difference density field;
-    the right panel compares the density profile along the cut ``Y_CUT`` for
-    the finite-volume and finite-difference schemes at ``RES_LOW`` against
-    the finite-difference ``RES_HIGH`` result. Saves ``orszag_tang.svg`` (and
-    a ``.png`` copy).
+    The left panel shows the high-resolution R5-FD density field; the right
+    panel compares the density profile along the cut ``Y_CUT`` for VL2-FV and
+    R5-FD at ``RES_LOW`` against the R5-FD ``RES_HIGH`` result. Saves
+    ``orszag_tang.svg`` (and a ``.png`` copy).
 
     Args:
         rerun: When True, force the underlying simulations to be re-run.
@@ -281,11 +337,9 @@ def plot(rerun):
     # ================= ↓ Load / run the states ↓ ================
     # -------------------------------------------------------------
 
-    fd_hi, x_hi = get_run("fd", FINITE_DIFFERENCE, RES_HIGH, rerun)
-    fd_lo, x_lo = get_run("fd", FINITE_DIFFERENCE, RES_LOW, rerun)
-    fv_lo, x_fv = get_run("fv_vl2", FINITE_VOLUME, RES_LOW, rerun)
-    turbulence_hi, _ = get_run("fd_turbulence", FINITE_DIFFERENCE, RES_HIGH, rerun, turbulence_setup=True)
-    turbulence_lo, _ = get_run("fd_turbulence", FINITE_DIFFERENCE, RES_LOW, rerun, turbulence_setup=True)
+    fv_lo, x_fv = get_run(VL2FV_RUN, RES_LOW, rerun)
+    fd_lo, x_lo = get_run(R5FD_RUN, RES_LOW, rerun)
+    fd_hi, x_hi = get_run(R5FD_RUN, RES_HIGH, rerun)
 
     def cut(density, x):
         """Return the density profile along the horizontal cut ``Y_CUT``."""
@@ -297,16 +351,15 @@ def plot(rerun):
     # closer to the high-resolution solution.
     reference_cut = np.interp(x_lo, x_hi, cut(fd_hi, x_hi))
     for label, density, x in (
-        (FV_LABEL, fv_lo, x_fv),
-        (FD_LABEL, fd_lo, x_lo),
-        (FD_TURBULENCE_LABEL, turbulence_lo, x_lo),
+        (VL2FV_LABEL, fv_lo, x_fv),
+        (R5FD_LABEL, fd_lo, x_lo),
     ):
         cut_difference = np.mean(np.abs(cut(density, x) - reference_cut))
-        print(f"{label}, {RES_LOW}: mean |cut - {RES_HIGH} cut| = {cut_difference:.4f}")
-    # How far the turbulence setup moves the whole density field.
-    for resolution, plain, turbulence in ((RES_LOW, fd_lo, turbulence_lo), (RES_HIGH, fd_hi, turbulence_hi)):
-        print(f"{FD_TURBULENCE_LABEL} vs {FD_LABEL}, {resolution}: mean |density difference| = "
-              f"{np.mean(np.abs(turbulence - plain)):.4f} (mean density {np.mean(plain):.3f})")
+        largest_difference = np.max(np.abs(cut(density, x) - reference_cut))
+        print(
+            f"{label}, {RES_LOW}: mean |cut - {RES_HIGH} cut| = {cut_difference:.4f}, "
+            f"largest {largest_difference:.4f}"
+        )
 
     # -------------------------------------------------------------
     # ================= ↑ Load / run the states ↑ ================
@@ -316,7 +369,7 @@ def plot(rerun):
     fig, axs = plt.subplots(1, 2, figsize=(TEXT_WIDTH, 3.0))
 
     # -------------------------------------------------------------
-    # ============ ↓ Left: high-resolution FD field ↓ ============
+    # =========== ↓ Left: high-resolution R5-FD field ↓ ==========
     # -------------------------------------------------------------
 
     # Rasterize the image to keep the resulting SVG small.
@@ -337,51 +390,44 @@ def plot(rerun):
     axs[0].axhline(Y_CUT, color="white", ls="--", lw=1.0, alpha=0.8)
 
     # -------------------------------------------------------------
-    # ============ ↑ Left: high-resolution FD field ↑ ============
+    # =========== ↑ Left: high-resolution R5-FD field ↑ ==========
     # -------------------------------------------------------------
 
     # -------------------------------------------------------------
     # =========== ↓ Right: density-cut comparison ↓ ==============
     # -------------------------------------------------------------
 
-    # FV 200 and FD 200 are compared against the FD 1024 reference.
+    # VL2-FV and R5-FD at 200^2 against the R5-FD 1024^2 reference.
     axs[1].plot(
         x_hi,
         cut(fd_hi, x_hi),
         color=REFERENCE_COLOR,
         linewidth=1.2,
-        label=f"{FD_LABEL}, ${RES_HIGH}^2$ (reference)",
+        label=f"reference ({R5FD_LABEL}, ${RES_HIGH}^2$)",
     )
     axs[1].plot(
         x_fv,
         cut(fv_lo, x_fv),
-        color=FV_COLOR,
-        label=f"{FV_LABEL}, ${RES_LOW}^2$",
+        color=VL2FV_COLOR,
+        label=VL2FV_LABEL,
     )
     axs[1].plot(
         x_lo,
         cut(fd_lo, x_lo),
-        color=FD_COLOR,
+        color=R5FD_COLOR,
         linestyle="--",
-        label=f"{FD_LABEL}, ${RES_LOW}^2$",
-    )
-    axs[1].plot(
-        x_lo,
-        cut(turbulence_lo, x_lo),
-        color=FD_COLOR,
-        linestyle=":",
-        label=f"{FD_TURBULENCE_LABEL}, ${RES_LOW}^2$",
+        label=R5FD_LABEL,
     )
 
     axs[1].set_xlabel("$x$")
     axs[1].set_ylabel("density")
-    figure_legend(fig, ncols=2)
+    figure_legend(fig, ncols=3)
 
     # -------------------------------------------------------------
     # =========== ↑ Right: density-cut comparison ↑ ==============
     # -------------------------------------------------------------
 
-    out = FIG_DIR / "orszag_tang.svg"
+    out = layout_path(FIG_DIR / "orszag_tang.svg")
     fig.savefig(out)
     fig.savefig(out.with_suffix(".png"))
     plt.close(fig)

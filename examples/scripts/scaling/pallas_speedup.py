@@ -1,9 +1,10 @@
 """
 Pallas versus native-JAX backend on one GPU: time per step and compiled memory.
 
-For both astronomix schemes -- the finite-difference scheme (WENO-Z, low-storage
-LSRK4, donated state, as in the scaling sections) and AthenaPK's finite-volume
-scheme (VL2: HLLC for hydrodynamics, HLLD with GLM cleaning for MHD) -- on the
+For the two core schemes of astronomix in their standard configurations -- R5-FD
+(the fifth-order finite-difference scheme with a Riemann flux, preset
+``FD_RIEMANN_IDEAL_GAS``, C_cfl = 1) and VL2-FV (AthenaPK's finite-volume scheme,
+preset ``ATHENAPK_VL2``, with HLLC for hydrodynamics, C_cfl = 0.3) -- on the
 native-JAX and on the Pallas backend, this script measures
 
 * the steady-state wall-clock time per step of the 3D sound wave
@@ -13,8 +14,9 @@ native-JAX and on the Pallas backend, this script measures
   temporary buffers, and the transient-to-argument ratio;
 
 and plots the Pallas speedup figure and the single-GPU memory figure of the
-methods paper. A few extra finite-difference Pallas points give the cost of the
-positivity-preserving WENO and of the SSPRK4 integrator.
+methods paper. The kernels of R5-FD exist in single precision only: in double
+precision a run that asks for the Pallas backend executes the array form, which
+shows as a Pallas-call count of zero in the record of the point.
 
 How a point is measured. The program is exactly the one ``time_integration``
 compiles: ``time_integration`` jitted with the state and the parameters as
@@ -66,7 +68,6 @@ from matplotlib.ticker import FixedFormatter, FixedLocator, NullLocator  # noqa:
 
 # astronomix constants
 from astronomix.plotting_helpers.paper_style import (  # noqa: E402
-    FD_COLOR,
     FV_COLOR,
     GUIDE_COLOR,
     COLUMN_WIDTH,
@@ -78,19 +79,14 @@ from astronomix.option_classes.simulation_config import (  # noqa: E402
     FINITE_DIFFERENCE,
     FINITE_VOLUME,
     HLLC,
-    HLLD,
     NATIVE_JAX,
     PALLAS,
-    LSRK4,
-    SSPRK54,
-    VL2,
 )
+from astronomix.option_classes.presets import ATHENAPK_VL2, FD_RIEMANN_IDEAL_GAS  # noqa: E402
 
 # astronomix containers
 from astronomix.option_classes.simulation_config import (  # noqa: E402
     BackendConfig,
-    FDSolverConfig,
-    FVSolverConfig,
     SimulationConfig,
     SnapshotSettings,
     StaticIntVector,
@@ -137,23 +133,20 @@ PHYSICS_TITLE = {
 #: default block, which the library reduces to a tiling of every grid; a
 #: silent fall-back to native JAX would show as a Pallas-call count of zero.
 RESOLUTIONS = (16, 32, 64, 96, 128, 192, 256, 320, 384, 448, 512, 576, 640, 768, 896, 1024)
-#: Resolutions of the extra finite-difference Pallas points (PP-WENO, SSPRK4).
-EXTRA_RESOLUTIONS = (128, 256)
 
-#: CFL numbers: the finite-difference value of the paper's smooth tests, the
-#: 3D value AthenaPK uses for VL2, and the bound under which the
-#: positivity-preserving WENO is provable (SSPRK4). The time step only sets
-#: the physical time covered; the cost of a step does not depend on it.
-FD_CFL = 1.5
-FV_CFL = 0.3
-POSITIVITY_PRESERVING_CFL = 0.75
+#: The two schemes (legend names of the paper) and their CFL numbers: the
+#: standard value of R5-FD and the 3D value AthenaPK uses for VL2. The time
+#: step only sets the physical time covered; the cost of a step does not
+#: depend on it.
+SCHEMES = ("R5-FD", "VL2-FV")
+SCHEME_CFL = {"R5-FD": 1.0, "VL2-FV": 0.3}
 
 #: Steps per run: about this many cell updates, between the two bounds. Small
 #: grids take many steps so that the per-run overhead (dispatch, the loop
 #: setup) is negligible; large grids few, since a step there already takes
 #: seconds.
-CELL_UPDATES_PER_RUN = 1.0e9
-MIN_STEPS = 3
+CELL_UPDATES_PER_RUN = 2.5e8
+MIN_STEPS = 10
 MAX_STEPS = 200
 
 #: Timed repetitions after the discarded first execution: at least the
@@ -174,8 +167,6 @@ POINT_FIELDS = (
     "physics",
     "scheme",
     "backend",
-    "integrator",
-    "positivity_preserving",
     "cfl",
     "resolution",
     "precision",
@@ -187,16 +178,17 @@ GIGABYTE = 1.0e9
 #: Plot style of the four configurations, in the colours of all figures of
 #: the paper: the Pallas backend solid with filled markers, native JAX as the
 #: dashed, hollow variant.
+SCHEME_COLOR = {"R5-FD": "tab:red", "VL2-FV": FV_COLOR}
+SCHEME_MARKER = {"R5-FD": "o", "VL2-FV": "s"}
 CONFIGURATION_STYLE = {
-    ("FD", "jax"): dict(label="FD (JAX)", marker="o", **variant_style(FD_COLOR)),
-    ("FD", "pallas"): dict(label="FD (Pallas)", color=FD_COLOR, marker="o", linestyle="-"),
-    ("FV", "jax"): dict(label="FV (JAX)", marker="s", **variant_style(FV_COLOR)),
-    ("FV", "pallas"): dict(label="FV (Pallas)", color=FV_COLOR, marker="s", linestyle="-"),
+    (scheme, backend): (
+        dict(label=f"{scheme} (JAX)", marker=SCHEME_MARKER[scheme], **variant_style(SCHEME_COLOR[scheme]))
+        if backend == "jax"
+        else dict(label=f"{scheme} (Pallas)", color=SCHEME_COLOR[scheme], marker=SCHEME_MARKER[scheme], linestyle="-")
+    )
+    for scheme in SCHEMES
+    for backend in ("jax", "pallas")
 }
-SPEEDUP_COLOR = {"FD": FD_COLOR, "FV": FV_COLOR}
-SPEEDUP_MARKER = {"FD": "o", "FV": "s"}
-MAIN_INTEGRATOR = {"FD": "LSRK4", "FV": "VL2"}
-MAIN_CFL = {"FD": FD_CFL, "FV": FV_CFL}
 RESOLUTION_TICKS = (16, 32, 64, 128, 256, 512, 1024)
 
 #: The resolution range of the speedup figure of the paper: from where the
@@ -231,23 +223,12 @@ def build_simulation_config(point: dict) -> SimulationConfig:
     resolution = point["resolution"]
     mhd = point["physics"] == "mhd"
 
-    if point["scheme"] == "FD":
-        time_integrator = LSRK4 if point["integrator"] == "LSRK4" else SSPRK54
-        scheme_options = dict(
-            solver_mode=FINITE_DIFFERENCE,
-            solver_config=FDSolverConfig(
-                time_integrator=time_integrator,
-                weno_z=True,
-                weno_positivity_preserving=point["positivity_preserving"],
-            ),
-        )
+    if point["scheme"] == "R5-FD":
+        scheme_options = dict(solver_mode=FINITE_DIFFERENCE, solver_config=FD_RIEMANN_IDEAL_GAS)
     else:
         scheme_options = dict(
             solver_mode=FINITE_VOLUME,
-            solver_config=FVSolverConfig(
-                time_integrator=VL2,
-                riemann_solver=HLLD if mhd else HLLC,
-            ),
+            solver_config=ATHENAPK_VL2 if mhd else ATHENAPK_VL2._replace(riemann_solver=HLLC),
         )
 
     backend = PALLAS if point["backend"] == "pallas" else NATIVE_JAX
@@ -560,7 +541,7 @@ def measure_point(point: dict) -> dict:
 
 def main_configurations(physics: str, precision: str) -> list:
     """
-    The four scheme x backend configurations of the main sweep.
+    The four scheme x backend configurations of the sweep.
 
     Args:
         physics: ``hydro`` or ``mhd``.
@@ -570,45 +551,9 @@ def main_configurations(physics: str, precision: str) -> list:
         The configurations (points without the resolution).
     """
     return [
-        dict(
-            physics=physics,
-            scheme=scheme,
-            backend=backend,
-            integrator=MAIN_INTEGRATOR[scheme],
-            positivity_preserving=False,
-            cfl=MAIN_CFL[scheme],
-            precision=precision,
-        )
-        for scheme in ("FD", "FV")
+        dict(physics=physics, scheme=scheme, backend=backend, cfl=SCHEME_CFL[scheme], precision=precision)
+        for scheme in SCHEMES
         for backend in ("jax", "pallas")
-    ]
-
-
-def extra_configurations(physics: str, precision: str) -> list:
-    """
-    The extra finite-difference Pallas configurations: LSRK4 and SSPRK4, each
-    without and with the positivity-preserving WENO, all at the CFL number of
-    the positivity-preserving runs so that the pairs differ in one option only.
-
-    Args:
-        physics: ``hydro`` or ``mhd``.
-        precision: ``single`` or ``double``.
-
-    Returns:
-        The configurations (points without the resolution).
-    """
-    return [
-        dict(
-            physics=physics,
-            scheme="FD",
-            backend="pallas",
-            integrator=integrator,
-            positivity_preserving=positivity_preserving,
-            cfl=POSITIVITY_PRESERVING_CFL,
-            precision=precision,
-        )
-        for integrator in ("LSRK4", "SSPRK4")
-        for positivity_preserving in (False, True)
     ]
 
 
@@ -688,8 +633,7 @@ def run_point_in_subprocess(point: dict, timeout_seconds: float) -> dict:
 def describe_record(record: dict) -> str:
     """A one-line summary of a point record for the job log."""
     name = (
-        f"{record['physics']} {record['scheme']} ({record['backend']}, {record['integrator']}"
-        f"{', PP' if record['positivity_preserving'] else ''}) N={record['resolution']} {record['precision']}"
+        f"{record['physics']} {record['scheme']} ({record['backend']}) N={record['resolution']} {record['precision']}"
     )
     if record["status"] != "ok":
         return f"{name}: {record['status'].upper()} at {record.get('failed_stage', '?')}: {record.get('error', '')[:300]}"
@@ -706,8 +650,8 @@ def describe_record(record: dict) -> str:
 def measure(arguments: argparse.Namespace) -> None:
     """
     Run the sweep of one precision for the requested physics, resuming from
-    the cache: every configuration climbs the resolution ladder until its
-    first failure; then the extra points follow.
+    the cache: every configuration (optionally only the given schemes and
+    backends) climbs the resolution ladder until its first failure.
 
     Args:
         arguments: The command-line arguments.
@@ -736,24 +680,19 @@ def measure(arguments: argparse.Namespace) -> None:
                     if record["status"] == "ok" and arguments.tag not in record["device_kind"].lower().replace(" ", ""):
                         print(f"WARNING: tag '{arguments.tag}' does not match the device '{record['device_kind']}'.")
                     if record["status"] == "ok" and record["backend"] == "pallas" and record["pallas_calls"] == 0:
-                        print("WARNING: a Pallas configuration ran without a single Pallas kernel.")
+                        print("NOTE: this Pallas configuration ran the array form (no Pallas kernel in the program).")
 
                     cached[key] = record
                     save_cache(path, list(cached.values()))
                     if record["status"] != "ok" and stop_after_failure:
                         stopped.add(configuration_index)
 
-        measure_ladder(
-            main_configurations(physics, arguments.precision),
-            arguments.resolutions,
-            stop_after_failure=True,
-        )
-        if not arguments.no_extras:
-            measure_ladder(
-                extra_configurations(physics, arguments.precision),
-                arguments.extra_resolutions,
-                stop_after_failure=False,
-            )
+        configurations = [
+            configuration
+            for configuration in main_configurations(physics, arguments.precision)
+            if configuration["scheme"] in arguments.schemes and configuration["backend"] in arguments.backends
+        ]
+        measure_ladder(configurations, arguments.resolutions, stop_after_failure=True)
 
 
 # -------------------------------------------------------------
@@ -791,21 +730,13 @@ def main_series(records: list, physics: str, scheme: str, backend: str) -> dict:
     Args:
         records: The point records.
         physics: ``hydro`` or ``mhd``.
-        scheme: ``FD`` or ``FV``.
+        scheme: ``R5-FD`` or ``VL2-FV``.
         backend: ``jax`` or ``pallas``.
 
     Returns:
         The records by resolution.
     """
-    selected = find_records(
-        records,
-        physics=physics,
-        scheme=scheme,
-        backend=backend,
-        integrator=MAIN_INTEGRATOR[scheme],
-        positivity_preserving=False,
-        cfl=MAIN_CFL[scheme],
-    )
+    selected = find_records(records, physics=physics, scheme=scheme, backend=backend, cfl=SCHEME_CFL[scheme])
     return {record["resolution"]: record for record in selected}
 
 
@@ -817,7 +748,7 @@ def speedup_series(records: list, physics: str, scheme: str, resolution_range: t
     Args:
         records: The point records.
         physics: ``hydro`` or ``mhd``.
-        scheme: ``FD`` or ``FV``.
+        scheme: ``R5-FD`` or ``VL2-FV``.
         resolution_range: Optional ``(smallest, largest)`` N to keep.
 
     Returns:
@@ -852,28 +783,40 @@ def save_figure(figure, figure_dir: str, name: str) -> None:
     print(f"wrote {os.path.join(figure_dir, name)}.{{svg,pdf,png}}")
 
 
-def plot_pallas_speedup(
-    records: list,
-    figure_dir: str,
-    name: str,
-    overlay_records: list = None,
-    overlay_label: str = None,
-    main_label_suffix: str = None,
-) -> None:
+def kernel_speedup_series(records: list, physics: str, scheme: str) -> tuple:
     """
-    The Pallas speedup figure: columns hydrodynamics | MHD, the speedup of the
-    Pallas over the native-JAX backend for FD and FV against N within
-    ``SPEEDUP_FIGURE_RESOLUTIONS``. The time per step of the configurations is
-    printed by ``print_main_table``.
+    The speedup of ``speedup_series`` within ``SPEEDUP_FIGURE_RESOLUTIONS``, at
+    the resolutions where the Pallas configuration really ran kernels (a run
+    that fell back to the array form has no kernel speedup).
 
     Args:
-        records: The point records of the main precision.
+        records: The point records.
+        physics: ``hydro`` or ``mhd``.
+        scheme: ``R5-FD`` or ``VL2-FV``.
+
+    Returns:
+        The resolutions and the speedups (arrays).
+    """
+    pallas = main_series(records, physics, scheme, "pallas")
+    resolutions, speedups = speedup_series(records, physics, scheme, SPEEDUP_FIGURE_RESOLUTIONS)
+    with_kernels = np.array([pallas[resolution]["pallas_calls"] > 0 for resolution in resolutions], dtype=bool)
+    return resolutions[with_kernels], speedups[with_kernels]
+
+
+def plot_pallas_speedup(single_records: list, double_records: list, figure_dir: str, name: str) -> None:
+    """
+    The Pallas speedup figure: columns hydrodynamics | MHD, the speedup of the
+    Pallas over the native-JAX backend against N within
+    ``SPEEDUP_FIGURE_RESOLUTIONS``: both schemes in single precision (solid,
+    filled markers) and every scheme with double-precision kernels in double
+    precision (dashed, hollow markers). The time per step of the
+    configurations is printed by ``print_main_table``.
+
+    Args:
+        single_records: The point records in single precision.
+        double_records: The point records in double precision (may be empty).
         figure_dir: The directory of the figure files.
         name: The figure file name (without extension).
-        overlay_records: Optional records of a second precision whose speedups
-            are added as the hollow, dashed variant.
-        overlay_label: The legend suffix of the overlay (e.g. "double").
-        main_label_suffix: The legend suffix of the main precision (e.g. "single").
     """
     use_paper_style()
     # Side by side in the single-column layout, stacked in one column (sharing
@@ -886,31 +829,18 @@ def plot_pallas_speedup(
     maximum_speedup = 1.0
     for axis, physics in zip(axes, PHYSICS):
         measured_resolutions = []
-        for scheme in ("FD", "FV"):
-            main_label = f"{scheme}, {main_label_suffix}" if main_label_suffix else scheme
-            series_of_precisions = [(records, dict(color=SPEEDUP_COLOR[scheme]), main_label)]
-            if overlay_records:
-                series_of_precisions.append(
-                    (overlay_records, variant_style(SPEEDUP_COLOR[scheme]), f"{scheme}, {overlay_label}")
-                )
-            for precision_records, style, label in series_of_precisions:
-                resolutions, speedups = speedup_series(
-                    precision_records,
-                    physics,
-                    scheme,
-                    SPEEDUP_FIGURE_RESOLUTIONS,
-                )
-                if not resolutions.size:
-                    continue
-                maximum_speedup = max(maximum_speedup, speedups.max())
-                measured_resolutions += list(resolutions)
-                axis.plot(
-                    resolutions,
-                    speedups,
-                    marker=SPEEDUP_MARKER[scheme],
-                    label=label,
-                    **style,
-                )
+        series_of_panel = [(single_records, scheme, dict(color=SCHEME_COLOR[scheme]), scheme) for scheme in SCHEMES]
+        series_of_panel += [
+            (double_records, scheme, variant_style(SCHEME_COLOR[scheme]), f"{scheme}, double precision")
+            for scheme in SCHEMES
+        ]
+        for precision_records, scheme, style, label in series_of_panel:
+            resolutions, speedups = kernel_speedup_series(precision_records, physics, scheme)
+            if not resolutions.size:
+                continue
+            maximum_speedup = max(maximum_speedup, speedups.max())
+            measured_resolutions += list(resolutions)
+            axis.plot(resolutions, speedups, marker=SCHEME_MARKER[scheme], label=label, **style)
         axis.set_title(PHYSICS_TITLE[physics])
         if not TWO_COLUMN or axis is axes[-1]:
             axis.set_xlabel(r"$N$ (grid $2N \times N \times N$)")
@@ -919,7 +849,12 @@ def plot_pallas_speedup(
     for axis in axes if TWO_COLUMN else axes[:1]:
         axis.set_ylabel(r"Pallas speedup $T_\mathrm{JAX} / T_\mathrm{Pallas}$")
         axis.set_ylim(0, 1.12 * maximum_speedup)
-    figure_legend(figure, ncols=2 if TWO_COLUMN else None)
+    # One legend entry per series, although both panels draw them.
+    entries = {}
+    for axis in axes:
+        for handle, label in zip(*axis.get_legend_handles_labels()):
+            entries.setdefault(label, handle)
+    figure_legend(figure, list(entries.values()), list(entries), ncols=2 if TWO_COLUMN else None)
     save_figure(figure, figure_dir, name)
 
 
@@ -994,11 +929,17 @@ def print_memory_table(records: list, resolution: int = MEMORY_TABLE_RESOLUTION)
         resolution: The resolution N (grid 2N x N x N).
     """
     print(f"\n% total compiled memory at N = {resolution} (grid {2 * resolution} x {resolution} x {resolution}), GB")
-    for scheme, backend in (("FD", "pallas"), ("FD", "jax"), ("FV", "pallas"), ("FV", "jax")):
+    for scheme, backend in ((scheme, backend) for scheme in SCHEMES for backend in ("pallas", "jax")):
         cells = []
         for physics in PHYSICS:
             record = main_series(records, physics, scheme, backend).get(resolution)
-            cells.append(f"{record['total_bytes'] / GIGABYTE:.1f}" if record else "--")
+            cells.append(
+                f"{record['total_bytes'] / GIGABYTE:.2f} "
+                f"(temp/arg {record['temp_bytes'] / record['argument_bytes']:.2f}, "
+                f"{record['total_bytes'] / (2 * resolution**3):.0f} B/cell)"
+                if record
+                else "--"
+            )
         backend_name = "\\texttt{Pallas}" if backend == "pallas" else "native \\texttt{JAX}"
         print(f"{scheme} & {backend_name} & " + " & ".join(cells) + " \\\\")
 
@@ -1024,7 +965,7 @@ def print_main_table(records: list, precision: str) -> None:
         print(
             "| N | "
             + " | ".join(f"{label} ms" for label in labels)
-            + " | FD speedup | FV speedup | "
+            + f" | {SCHEMES[0]} speedup | {SCHEMES[1]} speedup | "
             + " | ".join(f"{label} GiB" for label in labels)
             + " | "
             + " | ".join(f"{label} temp/arg" for label in labels)
@@ -1044,7 +985,7 @@ def print_main_table(records: list, precision: str) -> None:
 
         for resolution in resolutions:
             speedups = []
-            for scheme in ("FD", "FV"):
+            for scheme in SCHEMES:
                 native = series[(scheme, "jax")].get(resolution)
                 pallas = series[(scheme, "pallas")].get(resolution)
                 speedups.append(f"{native['time_per_step'] / pallas['time_per_step']:.2f}" if native and pallas else "-")
@@ -1059,52 +1000,11 @@ def print_main_table(records: list, precision: str) -> None:
             )
 
 
-def print_extra_table(records: list, precision: str) -> None:
-    """
-    Print the extra finite-difference Pallas points: time per step and
-    memory ratio of LSRK4 and SSPRK4 without and with the positivity-preserving
-    WENO, and the relative cost of the positivity-preserving WENO.
-
-    Args:
-        records: The point records of one precision.
-        precision: The precision (for the heading).
-    """
-    extras = find_records(records, scheme="FD", backend="pallas", cfl=POSITIVITY_PRESERVING_CFL)
-    if not extras:
-        return
-    print(f"\n### FD (Pallas) extras, {precision} precision, C_cfl = {POSITIVITY_PRESERVING_CFL}")
-    print("| physics | N | integrator | ms/step | ms/step with PP | PP cost | temp/arg | temp/arg with PP |")
-    print("|---|---|---|---|---|---|---|---|")
-    for physics in PHYSICS:
-        for resolution in sorted({record["resolution"] for record in extras}):
-            for integrator in ("LSRK4", "SSPRK4"):
-                pair = {
-                    positivity_preserving: find_records(
-                        extras,
-                        physics=physics,
-                        resolution=resolution,
-                        integrator=integrator,
-                        positivity_preserving=positivity_preserving,
-                    )
-                    for positivity_preserving in (False, True)
-                }
-                if not pair[False] or not pair[True]:
-                    continue
-                without, with_pp = pair[False][0], pair[True][0]
-                print(
-                    f"| {physics} | {resolution} | {integrator} | {1e3 * without['time_per_step']:.4g} | "
-                    f"{1e3 * with_pp['time_per_step']:.4g} | "
-                    f"{100 * (with_pp['time_per_step'] / without['time_per_step'] - 1):+.0f} % | "
-                    f"{without['temp_bytes'] / without['argument_bytes']:.2f} | "
-                    f"{with_pp['temp_bytes'] / with_pp['argument_bytes']:.2f} |"
-                )
-
-
 def make_figures(arguments: argparse.Namespace) -> None:
     """
-    The figures and tables from the cache: the Pallas speedup figure and the
-    memory figure of each measured precision; the single-precision speedup
-    figure carries the double-precision speedups as an overlay when they exist.
+    The figures and tables from the cache: the Pallas speedup figure (single
+    precision, with the double-precision speedups where kernels exist), the
+    memory figure of each measured precision and the tables.
 
     Args:
         arguments: The command-line arguments.
@@ -1116,23 +1016,14 @@ def make_figures(arguments: argparse.Namespace) -> None:
     double_records = records_by_precision["double"]
 
     if single_records:
-        plot_pallas_speedup(
-            single_records,
-            arguments.figure_dir,
-            "pallas_speedup",
-            overlay_records=double_records or None,
-            overlay_label="double",
-            main_label_suffix="single",
-        )
+        plot_pallas_speedup(single_records, double_records, arguments.figure_dir, "pallas_speedup")
         plot_memory_breakdown(single_records, arguments.figure_dir, "single_gpu_memory_breakdown")
         print_memory_table(single_records)
     if double_records:
-        plot_pallas_speedup(double_records, arguments.figure_dir, "pallas_speedup_fp64")
         plot_memory_breakdown(double_records, arguments.figure_dir, "single_gpu_memory_breakdown_fp64")
 
     for precision, records in records_by_precision.items():
         print_main_table(records, precision)
-        print_extra_table(records, precision)
 
 
 # -------------------------------------------------------------
@@ -1148,8 +1039,8 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--physics", nargs="+", choices=PHYSICS, default=list(PHYSICS))
     parser.add_argument("--precision", choices=PRECISIONS, default="single")
     parser.add_argument("--resolutions", nargs="+", type=int, default=list(RESOLUTIONS))
-    parser.add_argument("--extra-resolutions", nargs="+", type=int, default=list(EXTRA_RESOLUTIONS))
-    parser.add_argument("--no-extras", action="store_true", help="skip the PP-WENO / SSPRK4 points")
+    parser.add_argument("--schemes", nargs="+", choices=SCHEMES, default=list(SCHEMES))
+    parser.add_argument("--backends", nargs="+", choices=("jax", "pallas"), default=["jax", "pallas"])
     parser.add_argument("--rerun", action="store_true", help="measure cached points again")
     parser.add_argument("--tag", default="gh200", help="GPU tag of the cache files")
     parser.add_argument("--data-dir", default=DEFAULT_DATA_DIR, help="directory of the cache files")
