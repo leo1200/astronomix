@@ -20,7 +20,8 @@ consumers read: the shard widened along every split axis by
                                  roll: valid 5 cells out, read 3)
     velocity falls            6  the array form on the rebuilt state (one
                                  roll: valid 5 cells out, read 4); with the
-                                 ramped correction weight only
+                                 ramped correction weight (the standard;
+                                 not with the smoothness switch)
     flux F_H along axis a     2  along a only: the guard reads the faces
                                  i - 1/2 ... i + 3/2
     guarded flux along a      1  along a only: the divergence reads the
@@ -33,8 +34,9 @@ consumers read: the shard widened along every split axis by
 
 so the halo of the MHD form is ``MHD_HALO`` = 7 cells (4 for the fluid chain,
 3 for the face-to-centre interpolation), of the hydrodynamic form
-``HYDRO_HALO`` = 4, with the ramped correction weight ``HYDRO_HALO_RAMP`` = 5
-(the velocity falls read 4 cells out, one more for their roll). A kernel
+``HYDRO_HALO_RAMP`` = 5 with the ramped correction weight (the standard; the
+velocity falls read 4 cells out, one more for their roll), ``HYDRO_HALO`` = 4
+with the smoothness switch. A kernel
 writes its whole region even where its own
 stencil reaches past the padding (its modular indexing then reads the other
 side of the padded array); those cells are never read.

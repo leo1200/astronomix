@@ -4,8 +4,9 @@ flux (``FDSolverConfig.ad_smooth_sibling``): values of the configured scheme,
 derivative of its smooth sibling at the same state.
 
 The limiters of the scheme (the WENO-Z weights with a relative epsilon of
-1e-6, the MP bounds, the smoothness switch of the cell-flux correction) decide
-between consistent values at ripple amplitude. Differentiated, each decision
+1e-6, the MP bounds and, with ``correction_ramp=False``, the smoothness switch
+of the cell-flux correction) decide between consistent values at ripple
+amplitude. Differentiated, each decision
 becomes the stencil of the branch that was active, and the exact derivative of
 a turbulent run is carried by a few cells and predicts no finite difference of
 the result. The smooth sibling (``sibling_config``) is the same scheme with

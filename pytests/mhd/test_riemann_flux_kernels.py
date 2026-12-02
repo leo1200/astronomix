@@ -10,8 +10,9 @@ GPU is present, and the step from the rough state compiled in float64. The two f
 programs of the same arithmetic (a compiler contracts products and sums as it sees them), so the
 comparison is to rounding, not bitwise. What the predicates refuse (it runs in the array form) and the
 rule of ``finalize_config`` for ``pallas_ct`` are checked without a run. The comparisons with a run are made
-for the default scheme (the smoothness switch, no basis blend) and for the scheme with
-``FDSolverConfig.correction_ramp`` and ``basis_blend`` (``BOTH_SCHEMES``): the kernels hold both.
+for the default scheme (the ramped correction weight, no basis blend), for the scheme with the smoothness switch
+(``FDSolverConfig.correction_ramp=False``) and for the scheme with the ramp and ``basis_blend``
+(``ALL_SCHEMES``): the kernels hold all three.
 
 The derivative of a kernel is the derivative of the array form (``diffable_pallas_call``), which
 ``test_riemann_flux_scheme.py`` checks, except the reverse mode with ``BackendConfig.pallas_adjoint``:
@@ -88,10 +89,11 @@ BOTH_PATHS = pytest.mark.parametrize(
     [True, pytest.param(False, marks=pytest.mark.gpu)],
     ids=["interpreted", "compiled"],
 )
-#: The solver options of the two forward schemes of the kernels: the default one (the smoothness switch of the
-#: cell-flux correction, no basis blend) and the one with the ramped correction weight and the basis blend.
-SCHEMES = {"default": {}, "ramp_blend": dict(correction_ramp=True, basis_blend=True)}
-BOTH_SCHEMES = pytest.mark.parametrize("scheme", list(SCHEMES))
+#: The solver options of the three forward schemes of the kernels: the default one (the ramped correction weight
+#: of the cell-flux correction, no basis blend), the one with the smoothness switch of the correction and the one
+#: with the ramped correction weight and the basis blend.
+SCHEMES = {"default": {}, "switch": dict(correction_ramp=False), "ramp_blend": dict(basis_blend=True)}
+ALL_SCHEMES = pytest.mark.parametrize("scheme", list(SCHEMES))
 
 #: The end time of the run from the rough state: two steps at a CFL number of 0.5.
 STEP_END_TIME = 0.01
@@ -121,8 +123,9 @@ ADJOINT_OUTLIERS = {"single": 1e-2, "double": 0.0}
 GRADIENT_STEPS = 3
 GRADIENT_TIME_STEP = 0.002
 GRADIENT_TOLERANCE = 1e-10
-#: The ghost layers that ``finalize_config`` derives (the stage-1 test checks the numbers: the seven layers that
-#: one right-hand side reads, rounded up to 8 so that a block shape tiles the padded grid of 16^3 cells, 32^3),
+#: The ghost layers that ``finalize_config`` derives (the stage-1 test checks the numbers: the eight layers that
+#: one right-hand side of the presets reads, with the ramped correction weight; the seven of the smoothness switch
+#: are rounded up to 8 so that a block shape tiles the padded grid of 16^3 cells, 32^3),
 #: and the count with which a block shape tiles it (the same since the fill before every right-hand side).
 DERIVED_GHOST_CELLS = {ISOTHERMAL: 8, IDEAL_GAS: 8}
 TILED_GHOST_CELLS = {ISOTHERMAL: 8, IDEAL_GAS: 8}
@@ -276,7 +279,7 @@ def _rough_step(equation_of_state, backend, interpret, dtype=jnp.float32, scheme
 
 
 @pytest.mark.slow
-@BOTH_SCHEMES
+@ALL_SCHEMES
 @BOTH_PATHS
 @BOTH_GASES
 def test_step_of_the_kernels_equals_the_array_form(equation_of_state, interpret, scheme):
@@ -294,7 +297,7 @@ def test_step_of_the_kernels_equals_the_array_form(equation_of_state, interpret,
 
 @pytest.mark.slow
 @pytest.mark.gpu
-@BOTH_SCHEMES
+@ALL_SCHEMES
 @BOTH_GASES
 def test_step_of_the_kernels_equals_the_array_form_in_double_precision(equation_of_state, scheme):
     """The two steps from the rough state in float64: the compiled kernels against the array form, to rounding."""
@@ -340,7 +343,7 @@ def _flux_cotangents(config, params, registered_variables, state, faces, cotange
 
 @pytest.mark.slow
 @pytest.mark.gpu
-@BOTH_SCHEMES
+@ALL_SCHEMES
 @pytest.mark.parametrize("precision", ["single", "double"])
 @BOTH_GASES
 def test_adjoint_kernels_equal_the_vjp_of_the_array_form(equation_of_state, precision, scheme):
@@ -383,7 +386,7 @@ def test_adjoint_kernels_equal_the_vjp_of_the_array_form(equation_of_state, prec
 
 @pytest.mark.slow
 @pytest.mark.gpu
-@BOTH_SCHEMES
+@ALL_SCHEMES
 @BOTH_GASES
 def test_gradient_of_steps_with_the_adjoint_kernels(equation_of_state, scheme):
     """

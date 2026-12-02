@@ -29,13 +29,14 @@ says how. The differences are of three kinds:
   * Constants in the branches of a select are typed scalars (``setup.zero``,
     ``setup.one``): a kernel has no weak types there.
 
-The kernels hold the choices of the array form: the smoothness switch or the
-ramped correction weight (``FDSolverConfig.correction_ramp``), the basis blend
-(``basis_blend``) and the smooth limiters (``smooth_limiters``; their shock
-sensor sigma at the faces is an input formed in the array form,
-``_riemann_flux._limiter_sensor``, so that its wide stencil widens no kernel
-window). The default configuration is the scheme of the paper, with the
-statements its kernels had before the options existed.
+The kernels hold the choices of the array form: the ramped correction weight
+(``FDSolverConfig.correction_ramp``, the standard) or the smoothness switch
+(``correction_ramp=False``), the basis blend (``basis_blend``) and the smooth
+limiters (``smooth_limiters``; their shock sensor sigma at the faces is an
+input formed in the array form, ``_riemann_flux._limiter_sensor``, so that its
+wide stencil widens no kernel window). With the smoothness switch and without
+the other options the kernels hold the statements they had before the options
+existed.
 
 Two kernels per axis, both with the stencil halo of 3 cells:
 
@@ -1738,8 +1739,8 @@ def _interface_flux_pallas_local(
 
     Args:
         conserved_state: The conserved state (possibly halo-padded).
-        auxiliary: The fields of ``_auxiliary_names`` (the default scheme:
-            face field and eta, without a field eta), each with a leading
+        auxiliary: The fields of ``_auxiliary_names`` (with the smoothness
+            switch: face field and eta, without a field eta), each with a leading
             axis of length 1.
         scalars: The four scalars of ``_kernel_setup``.
 

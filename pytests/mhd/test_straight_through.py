@@ -3,10 +3,11 @@ The straight-through derivative of the finite-difference scheme with a Riemann f
 (``FDSolverConfig.ad_smooth_sibling``): values of the configured scheme, derivative of its smooth sibling (the
 ramped correction weight, the basis blend and the smooth limiters) at the same state.
 
-* the option is off by default, and the default scheme is the one with the smoothness switch and without the
-  basis blend;
+* the option is off by default, and the default scheme is the one with the ramped correction weight and without
+  the basis blend (the smoothness switch is the option ``correction_ramp=False``);
 * the rules of ``finalize_config``: the option needs ``scheme = RIEMANN_FLUX``, excludes ``smooth_limiters`` (the
-  scheme would be its own sibling) and takes the ghost layers of the sibling's stencil;
+  scheme would be its own sibling) and takes the ghost layers of the sibling's stencil; the flux-splitting scheme
+  finalizes with the default fields;
 * with the option the interface flux, the edge EMFs and a stage right-hand side have the values of the scheme
   without it, bit for bit;
 * the derivative of one flux call and of the edge EMFs is the derivative of the sibling at the same state, and
@@ -43,7 +44,7 @@ from astronomix.option_classes.simulation_config import (
 )
 
 # astronomix containers
-from astronomix.option_classes.presets import FD_RIEMANN_IDEAL_GAS, FD_RIEMANN_ISOTHERMAL
+from astronomix.option_classes.presets import FD_PAPER, FD_RIEMANN_IDEAL_GAS, FD_RIEMANN_ISOTHERMAL
 from astronomix.option_classes.simulation_config import (
     BackendConfig,
     BoundarySettings,
@@ -249,10 +250,18 @@ def _difference(a, b):
 # ======================= configuration =======================
 
 
-def test_option_is_off_by_default_and_the_default_scheme_is_the_papers():
+def test_option_is_off_by_default_and_the_default_scheme_has_the_ramp():
+    """The standard: the ramped correction weight, no basis blend, no smooth limiters, no straight-through rule."""
     for solver in (FDSolverConfig(), FD_RIEMANN_ISOTHERMAL, FD_RIEMANN_IDEAL_GAS):
         assert solver.ad_smooth_sibling is False
-        assert solver.correction_ramp is False and solver.basis_blend is False and solver.smooth_limiters is False
+        assert solver.correction_ramp is True and solver.basis_blend is False and solver.smooth_limiters is False
+    # through the presets and through a bare configuration of the scheme alike, also after finalize_config
+    for solver in (FD_RIEMANN_IDEAL_GAS, FDSolverConfig(scheme=FD_RIEMANN_IDEAL_GAS.scheme)):
+        _, config = _finalized(_config(IDEAL_GAS)._replace(solver_config=solver))
+        assert config.solver_config.correction_ramp is True and reads_velocity_fall(config)
+    # the smoothness switch on request
+    _, switched = _finalized(_config(IDEAL_GAS, correction_ramp=False))
+    assert switched.solver_config.correction_ramp is False and not reads_velocity_fall(switched)
 
 
 def test_sibling_configuration():
@@ -264,18 +273,29 @@ def test_sibling_configuration():
         True, True, True, False,
     )
     assert sibling._replace(solver_config=config.solver_config) == config
-    # with the ramp and the blend configured, the option keeps them in the forward scheme
-    _, ramped = _finalized(_config(IDEAL_GAS, ad_smooth_sibling=True, correction_ramp=True, basis_blend=True))
+    # with the blend configured, or the smoothness switch, the option keeps it in the forward scheme
+    _, ramped = _finalized(_config(IDEAL_GAS, ad_smooth_sibling=True, basis_blend=True))
     assert ramped.solver_config.correction_ramp and ramped.solver_config.basis_blend
-    assert reads_velocity_fall(ramped) and not reads_velocity_fall(config)
+    _, switched = _finalized(_config(IDEAL_GAS, ad_smooth_sibling=True, correction_ramp=False))
+    assert switched.solver_config.correction_ramp is False and switched.solver_config.basis_blend is False
+    assert reads_velocity_fall(ramped) and reads_velocity_fall(config) and not reads_velocity_fall(switched)
 
 
 @pytest.mark.parametrize("option", ["correction_ramp", "basis_blend", "smooth_limiters", "ad_smooth_sibling"])
 def test_options_are_rejected_with_the_other_scheme(option):
-    solver = FDSolverConfig(scheme=WENO_FLUX_SPLITTING, **{option: True})
+    """Under ``WENO_FLUX_SPLITTING`` the options of the Riemann-flux scheme keep their defaults (the ramp's is True)."""
+    solver = FDSolverConfig(scheme=WENO_FLUX_SPLITTING, **{option: not FDSolverConfig._field_defaults[option]})
     config = _config(ISOTHERMAL)._replace(solver_config=solver)
-    with pytest.raises(ValueError, match=f"{option} requires scheme=RIEMANN_FLUX"):
+    with pytest.raises(ValueError, match=f"{option} is read with scheme=RIEMANN_FLUX only"):
         _finalized(config)
+
+
+def test_the_flux_splitting_scheme_finalizes_with_the_default_fields():
+    """``FDSolverConfig()`` (flux splitting) and its paper preset: the default fields pass, nothing is changed."""
+    for solver in (FDSolverConfig(), FD_PAPER):
+        assert solver.scheme == WENO_FLUX_SPLITTING
+        _, config = _finalized(_config(ISOTHERMAL)._replace(solver_config=solver))
+        assert config.solver_config == solver
 
 
 def test_option_is_rejected_with_the_smooth_limiters():
@@ -294,15 +314,20 @@ def test_finalize_config_serves_the_option_with_both_backends():
         _, config = _finalized(_config(IDEAL_GAS, backend=backend, ad_smooth_sibling=True))
         assert config.solver_config.ad_smooth_sibling is True
         # the forward scheme stays the configured one
-        assert config.solver_config.smooth_limiters is False and config.solver_config.correction_ramp is False
+        assert config.solver_config.smooth_limiters is False and config.solver_config.basis_blend is False
+        assert config.solver_config.correction_ramp is True
 
 
 def test_ghost_layers_cover_the_stencil_of_the_sibling():
-    """Open boundaries: default 7 -> 8 (MHD, 3D) and 4 (hydrodynamics, 1D); ramp 8 and 5; the option 11 -> 12 and 8."""
+    """
+    Open boundaries: default (the ramp) 8 (MHD, 3D) and 5 (hydrodynamics, 1D), also with the blend; the smoothness
+    switch 7 -> 8 and 4; the option 11 -> 12 and 8.
+    """
     layers = {}
     for name, options in (
         ("default", {}),
-        ("ramp", dict(correction_ramp=True, basis_blend=True)),
+        ("ramp", dict(basis_blend=True)),
+        ("switch", dict(correction_ramp=False)),
         ("option", dict(ad_smooth_sibling=True)),
         ("smooth", dict(smooth_limiters=True)),
     ):
@@ -311,7 +336,7 @@ def test_ghost_layers_cover_the_stencil_of_the_sibling():
             _config(ISOTHERMAL, num_cells=64, boundary=OPEN_BOUNDARY, mhd=False, dimensionality=1, **options)
         )
         layers[name] = (mhd.num_ghost_cells, hydro.num_ghost_cells)
-    assert layers == {"default": (8, 4), "ramp": (8, 5), "option": (12, 8), "smooth": (12, 8)}
+    assert layers == {"default": (8, 5), "ramp": (8, 5), "switch": (8, 4), "option": (12, 8), "smooth": (12, 8)}
 
 
 def test_adjoint_kernels_of_the_sibling_are_selected_in_the_reverse_mode_only():
@@ -490,7 +515,7 @@ def test_ghost_layers_cover_the_derivative_of_the_sibling():
     """
     Open boundaries in a differentiated right-hand side (hydrodynamic form, 1D, ``_exposed_rhs``): with the ghost
     layers that ``finalize_config`` sets for the option (8) the value and the tangent of the right-hand side do not
-    change when layers are added; with the 4 layers of the default scheme the tangent does. The density rises
+    change when layers are added; with the 5 layers of the default scheme (the ramp) the tangent does. The density rises
     eightfold across the box, so that the wrap of the padded array is a jump which the sibling's sensor marks as
     soon as a stencil reaches around it (with the state of the other tests a missing layer does not show).
     """
@@ -499,6 +524,9 @@ def test_ghost_layers_cover_the_derivative_of_the_sibling():
         _config(IDEAL_GAS, num_cells, boundary=OPEN_BOUNDARY, mhd=False, dimensionality=1, ad_smooth_sibling=True)
     )
     assert config.num_ghost_cells == 8
+    _, without = _finalized(_config(IDEAL_GAS, num_cells, boundary=OPEN_BOUNDARY, mhd=False, dimensionality=1))
+    default_layers = without.num_ghost_cells
+    assert default_layers == 5
     params = _params(IDEAL_GAS)
     x = (np.arange(num_cells) + 0.5) / num_cells
     random = np.random.default_rng(3)
@@ -522,10 +550,10 @@ def test_ghost_layers_cover_the_derivative_of_the_sibling():
 
     value, expected = value_and_tangent(16)
     set_value, obtained = value_and_tangent(config.num_ghost_cells)
-    _, too_few = value_and_tangent(4)
+    _, too_few = value_and_tangent(default_layers)
     assert np.all(np.isfinite(expected)) and np.max(np.abs(expected)) > 0.0
     assert set_value.tobytes() == value.tobytes()
-    print(f"tangent with 8 layers against 16: {_difference(obtained, expected):.2e}, with 4 layers: "
+    print(f"tangent with 8 layers against 16: {_difference(obtained, expected):.2e}, with {default_layers} layers: "
           f"{_difference(too_few, expected):.2e}")
     assert _difference(obtained, expected) < ROUNDING
     assert _difference(too_few, expected) > 1e-3

@@ -701,17 +701,23 @@ class FDSolverConfig(NamedTuple):
     riemann_solver: int = RIEMANN_BY_EOS
 
     #: Weight of the cell-flux correction of ``scheme = RIEMANN_FLUX``,
-    #: ``F^c = F^RS + s (-Delta^2 f / 24 + 7 Delta^4 f / 5760)``. ``False``
-    #: (the scheme of the paper): the smoothness switch per flux component,
-    #: s = 0 where ``max_k IS_k > 2 min_k IS_k`` for the three Jiang-Shu
-    #: indicators of the cell fluxes on the window i - 2 .. i + 2 or
-    #: i - 1 .. i + 3, else s = 1. ``True``: one weight for all components,
-    #: continuous in the state, ``s = min(ramp(phi; 0.5, 0.75), ramp(r; 4, 6))``
-    #: with ``ramp(x; on, off) = clip((off - x) / (off - on), 0, 1)``, phi the
+    #: ``F^c = F^RS + s (-Delta^2 f / 24 + 7 Delta^4 f / 5760)``. ``True``
+    #: (the standard): one weight for all components, continuous in the
+    #: state, ``s = min(ramp(phi; 0.5, 0.75), ramp(r; 4, 6))`` with
+    #: ``ramp(x; on, off) = clip((off - x) / (off - on), 0, 1)``, phi the
     #: largest velocity fall between two neighbours in fast speeds and r the
-    #: density ratio over the cells i - 2 .. i + 3. The ramp reads one cell
-    #: more to either side (ghost layers: hydrodynamics 5 instead of 4).
-    correction_ramp: bool = False
+    #: density ratio over the cells i - 2 .. i + 3: the full correction in
+    #: smooth flow, none at a shock or a strong density jump. ``False`` (the
+    #: earlier scheme, as an option): the smoothness switch per flux
+    #: component, s = 0 where ``max_k IS_k > 2 min_k IS_k`` for the three
+    #: Jiang-Shu indicators of the cell fluxes on the window i - 2 .. i + 2
+    #: or i - 1 .. i + 3, else s = 1 (a ratio of indicators: ripples of any
+    #: amplitude switch the correction off). The ramp reads one cell more to
+    #: either side than the switch (ghost layers in hydrodynamics: 5, with the
+    #: switch 4).
+    #: Read with ``scheme = RIEMANN_FLUX`` only; with
+    #: ``WENO_FLUX_SPLITTING`` the field keeps its default.
+    correction_ramp: bool = True
 
     #: Basis blend of ``scheme = RIEMANN_FLUX`` (MHD form): the face values of
     #: the characteristic reconstruction go over into the component-wise ones
@@ -720,7 +726,7 @@ class FDSolverConfig(NamedTuple):
     #: the WENO5-Z value with the MP bound of each primitive component. The
     #: characteristic basis turns with B_t / |B_t| and is not Lipschitz in the
     #: state at B_t = 0; with the blend the face values are. ``False`` (the
-    #: scheme of the paper): the characteristic values everywhere.
+    #: standard): the characteristic values everywhere.
     basis_blend: bool = False
 
     #: Smooth limiters of ``scheme = RIEMANN_FLUX``, for differentiable runs:
@@ -748,7 +754,7 @@ class FDSolverConfig(NamedTuple):
     #: rule (a jump the sensor does not mark, such as a contact with a density
     #: ratio below 2, gets small ripples). It implies ``correction_ramp`` and
     #: ``basis_blend`` (``finalize_config`` sets them). The reach of the sensor
-    #: adds ghost layers (hydrodynamics 8 instead of 4, MHD 12 instead of 8).
+    #: adds ghost layers (hydrodynamics 8 instead of 5, MHD 12 instead of 8).
     #: In the array form only: the backend must be ``NATIVE_JAX``. To keep the
     #: forward values of the configured scheme and take only the derivative of
     #: this one, use ``ad_smooth_sibling``.
@@ -1251,18 +1257,19 @@ def _required_ghost_cells(config: SimulationConfig) -> int:
 
     solver = config.solver_config
     if solver.scheme == RIEMANN_FLUX:
-        # Every gas, both integrators (each fills the boundary before every right-hand side). One right-hand
-        # side reads four layers: the guarded flux at a face reads the cells from three below to four above it,
-        # the update of a cell therefore four cells to either side. In MHD each of those cells holds a field
-        # rebuilt from the faces three below to two above it (seven layers); the constrained transport and the
-        # energy flux read six, the resistive electromotive force (sixth-order difference of edge values 2.5,
-        # interpolation to the edge 1.5, sixth-order slope 3) seven. MHD is 3D only, so its count is 7 rounded
-        # up for the kernels: 8. The explicit sources are part of the right-hand side.
+        # Every gas, both integrators (each fills the boundary before every right-hand side). With the
+        # smoothness switch of the cell-flux correction (``correction_ramp=False``) one right-hand side reads
+        # four layers: the guarded flux at a face reads the cells from three below to four above it, the update
+        # of a cell therefore four cells to either side. In MHD each of those cells holds a field rebuilt from
+        # the faces three below to two above it (seven layers); the constrained transport and the energy flux
+        # read six, the resistive electromotive force (sixth-order difference of edge values 2.5, interpolation
+        # to the edge 1.5, sixth-order slope 3) seven. The explicit sources are part of the right-hand side.
         layers = 7 if config.mhd else 4
         if solver.correction_ramp:
-            # The velocity falls of the correction weight: the flux F_H at a face reads the cells from three
-            # below to four above it, the guarded flux one face more to either side, the update of a cell
-            # therefore five cells to either side; in MHD with the rebuilt field eight.
+            # The standard, the ramped correction weight, reads the velocity falls: the flux F_H at a face reads
+            # the cells from three below to four above it, the guarded flux one face more to either side, the
+            # update of a cell therefore five cells to either side; in MHD with the rebuilt field eight. MHD is
+            # 3D only, so its count is rounded up for the kernels: 8 with the ramp and with the switch.
             layers = 8 if config.mhd else 5
         if solver.smooth_limiters or solver.ad_smooth_sibling:
             # With ``smooth_limiters`` the sensor of the face values is the smallest value over three faces on
@@ -1862,9 +1869,11 @@ def finalize_config(config: SimulationConfig, state_shape) -> SimulationConfig:
                 raise ValueError("time_integrator=SSPRK33 requires scheme=RIEMANN_FLUX.")
             if fd_config.riemann_solver != RIEMANN_BY_EOS:
                 raise ValueError("FDSolverConfig.riemann_solver is read with scheme=RIEMANN_FLUX only.")
+            # The options of the other scheme are not read: they keep their defaults (``correction_ramp`` is
+            # True by default, so the comparison is with the field defaults, not with False).
             for name in ("correction_ramp", "basis_blend", "smooth_limiters", "ad_smooth_sibling"):
-                if getattr(fd_config, name):
-                    raise ValueError(f"FDSolverConfig.{name} requires scheme=RIEMANN_FLUX.")
+                if getattr(fd_config, name) != FDSolverConfig._field_defaults[name]:
+                    raise ValueError(f"FDSolverConfig.{name} is read with scheme=RIEMANN_FLUX only.")
         elif fd_config.scheme == RIEMANN_FLUX:
             # What the scheme serves.
             if config.geometry != CARTESIAN or (config.mhd and config.dimensionality != 3):

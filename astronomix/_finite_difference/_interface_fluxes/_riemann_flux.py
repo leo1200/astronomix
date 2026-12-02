@@ -16,9 +16,10 @@ uses its names. ``_interface_flux_x`` returns the flux at the faces i + 1/2
     4. Riemann flux F^RS (section "The flux at the face"): HLLEM-T for a
        barotropic gas, HLLD with bounded outer speeds for the ideal gas, or
        HLL for both,
-    5. cell-flux correction F^c with the smoothness switch per component or,
-       with ``FDSolverConfig.correction_ramp``, with the correction weight (a
-       shock sensor with two ramps, continuous in the state),
+    5. cell-flux correction F^c with the correction weight (a shock sensor
+       with two ramps, continuous in the state; ``FDSolverConfig.
+       correction_ramp``, the standard) or, with ``correction_ramp=False``,
+       with the smoothness switch per component,
     6. H-correction F^H,
     7. guard: the flux limited towards the first-order Lax-Friedrichs flux
        (section "The guard").
@@ -32,11 +33,12 @@ MP bound is weighted by 1 - sigma (``_limiters``). At a marked face the
 limiters are those of the default scheme, in smooth flow they are relaxed.
 Without the option no value of the module changes.
 
-The default configuration is the scheme of the paper: the smoothness switch
-and the characteristic face values. ``FDSolverConfig.correction_ramp`` and
-``FDSolverConfig.basis_blend`` select the ramped weight of step 5 and the
-blend of the characteristic with the component-wise face values in step 3
-(``_basis_weight``); ``smooth_limiters`` is built on both.
+The default configuration is the standard scheme: the ramped correction
+weight of step 5 (``FDSolverConfig.correction_ramp``) and the characteristic
+face values. ``correction_ramp=False`` selects the smoothness switch of step 5
+instead, ``FDSolverConfig.basis_blend`` the blend of the characteristic with
+the component-wise face values in step 3 (``_basis_weight``);
+``smooth_limiters`` is built on the ramp and the blend.
 
 With ``FDSolverConfig.ad_smooth_sibling`` the flux of ``interface_flux`` has
 the values of the configured scheme and the derivative of its smooth sibling
@@ -1421,13 +1423,14 @@ def _cell_flux_correction(
     f_m = F_x(q_m), m = i - 2 .. i + 3, for dx^2 f_xx and dx^4 f_xxxx at
     i + 1/2.
 
-    ``weight`` None (the default scheme): with the smoothness switch (eq.
-    ``switch``), a flux component whose cell fluxes are not smooth on the
-    window i - 2 .. i + 2 or i - 1 .. i + 3 keeps F^c = F^RS.
-
     ``weight`` the correction weight s (``FDSolverConfig.correction_ramp``,
-    eq. ``weight``): F^c = F^RS + s (-Delta^2 f / 24 + 7 Delta^4 f / 5760) for
-    every component; s = 1 is the full correction, s = 0 keeps F^RS.
+    the standard, eq. ``weight``): F^c = F^RS + s (-Delta^2 f / 24 +
+    7 Delta^4 f / 5760) for every component; s = 1 is the full correction,
+    s = 0 keeps F^RS.
+
+    ``weight`` None (``correction_ramp=False``): with the smoothness switch
+    (eq. ``switch``), a flux component whose cell fluxes are not smooth on the
+    window i - 2 .. i + 2 or i - 1 .. i + 3 keeps F^c = F^RS.
     """
     f_m2, f_m1, f_0, f_p1, f_p2, f_p3 = (_at_state(F, k) for k in range(-2, 4))
     d2f = (-5.0 * (f_m2 + f_p3) + 39.0 * (f_m1 + f_p2) - 34.0 * (f_0 + f_p1)) / 48.0

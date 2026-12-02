@@ -165,7 +165,8 @@ def _riemann_flux_increment(
         )
     use_kernels = _riemann_flux_pallas_supported(conserved_state, config)
     compression = transverse_compression(conserved_state, params, config, registered_variables)
-    # the velocity falls: the ramped correction weight and the smooth limiters (the default scheme reads none)
+    # the velocity falls: the ramped correction weight (the standard) and the smooth limiters read them (the
+    # smoothness switch, correction_ramp=False, reads none)
     falls = None
     if reads_velocity_fall(config):
         falls = velocity_fall(conserved_state, params, config, registered_variables)

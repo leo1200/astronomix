@@ -76,9 +76,9 @@ BOTH_PATHS = pytest.mark.parametrize(
     [True, pytest.param(False, marks=pytest.mark.gpu)],
     ids=["interpreted", "compiled"],
 )
-#: The solver options of the two forward schemes of the kernels: the default one (the smoothness switch of the
-#: cell-flux correction) and the one with the ramped correction weight (the basis blend acts in the MHD form only).
-SCHEMES = {"default": {}, "ramp": dict(correction_ramp=True)}
+#: The solver options of the two forward schemes of the kernels: the default one (the ramped correction weight of
+#: the cell-flux correction) and the one with the smoothness switch (the basis blend acts in the MHD form only).
+SCHEMES = {"default": {}, "switch": dict(correction_ramp=False)}
 BOTH_SCHEMES = pytest.mark.parametrize("scheme", list(SCHEMES))
 
 #: Bound on the largest difference between the kernels and the array form after two steps from the rough state
@@ -95,8 +95,9 @@ DOUBLE_STEP_TOLERANCE = 1e-12
 #: near-tie of a selection that the two programs decide differently makes the derivative jump.
 ADJOINT_TOLERANCE = {"single": 1e-4, "double": 1e-11}
 ADJOINT_OUTLIERS = {"single": 1e-2, "double": 0.0}
-#: The ghost layers of the hydrodynamic form (``finalize_config``): a block of 8 cells tiles 16 + 2 * 4.
-GHOST_CELLS = 4
+#: The ghost layers of the hydrodynamic form in 3D (``finalize_config``): with the ramped correction weight 5,
+#: rounded up to 8 for the kernels, with the smoothness switch 4; a block of 8 cells tiles 16 + 2 * 8 and 16 + 2 * 4.
+GHOST_CELLS = {"default": 8, "switch": 4}
 
 
 def _config(equation_of_state, backend, interpret=False, boundary=PERIODIC_BOUNDARY, dimensionality=3, mhd=False,

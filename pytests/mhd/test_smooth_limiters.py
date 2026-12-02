@@ -228,14 +228,15 @@ def test_finalize_config_rejects_the_option_with_the_other_scheme():
 def test_ghost_layers_with_the_option():
     """
     The sensor of the face values reaches ``LIMITER_REACH`` = 3 faces further: the update of a cell reads 8 cells
-    to either side (default 5), in MHD 11 layers with the rebuilt field, rounded to 12 (default 8). The counts of
-    ``finalize_config`` are written out there: a change of the reach has to change them too.
+    to either side (default, the ramped weight: 5; the smoothness switch: 4), in MHD 11 layers with the rebuilt
+    field, rounded to 12 (default 8). The counts of ``finalize_config`` are written out there: a change of the reach
+    has to change them too.
     """
     _, default = _finalized(_config(boundary=OPEN_BOUNDARY))
     _, smooth = _finalized(_config(SMOOTH_PRESET, boundary=OPEN_BOUNDARY))
     assert (default.num_ghost_cells, smooth.num_ghost_cells) == (8, 12)
     layers = []
-    for solver_config in (FD_RIEMANN_ISOTHERMAL, SMOOTH_PRESET):
+    for solver_config in (FD_RIEMANN_ISOTHERMAL._replace(correction_ramp=False), FD_RIEMANN_ISOTHERMAL, SMOOTH_PRESET):
         hydro = SimulationConfig(
             solver_mode=FINITE_DIFFERENCE,
             dimensionality=1,
@@ -249,8 +250,9 @@ def test_ghost_layers_with_the_option():
             progress_bar=False,
         )
         layers.append(finalize_config(hydro, (get_registered_variables(hydro).num_vars, 64)).num_ghost_cells)
-    # the default scheme reads four cells; the ramped weight of the option one more, the reach of the sensor three
-    assert layers == [4, 5 + _riemann_flux.LIMITER_REACH]
+    # the smoothness switch reads four cells; the ramped weight of the default scheme one more, the reach of the
+    # sensor of the option three more
+    assert layers == [4, 5, 5 + _riemann_flux.LIMITER_REACH]
 
 
 # ======================= the sensor =======================
