@@ -2,9 +2,10 @@
 Smooth accretion at the default widths: everything a sink takes from the gas
 vanishes with its activation. A massless seed off the centre of the clump
 accretes once at activations 0, 10⁻⁶, 10⁻³ and 1; the accreted mass scales
-with the activation, the position shift goes to 0 with it, and mass and
-momentum are conserved at every activation, including the momentum the
-seed exchanges with the gas when its velocity is tied to that of the gas.
+with the smooth step S(a) = 3a² − 2a³ of the activation, the position shift
+goes to 0 with it, and mass and momentum are conserved at every activation,
+including the momentum the seed exchanges with the gas when its velocity is
+tied to that of the gas.
 """
 
 # general
@@ -36,13 +37,23 @@ from _sink_helpers import (
 
 pytestmark = pytest.mark.x64
 
-#: The relative tolerance of the conservation checks. The new density of a
-#: cell is rounded at its own size, about 10⁻¹⁰ of the density the seed takes
-#: at activation 10⁻⁶.
+#: The relative tolerance of the conservation checks.
 CONSERVATION_TOLERANCE = 1e-8
+
+#: The rounding of the gas's loss, relative to the mass and momentum of the
+#: cells the seed takes from: the new density and momentum of a cell are
+#: rounded at their own size. At activation 10⁻⁶ the seed takes
+#: S(10⁻⁶) ≈ 3 × 10⁻¹² of what a full sink takes, about 10⁻¹³ of the mass of
+#: those cells, which is compared within this rounding.
+ROUNDING_TOLERANCE = 1e-15
 
 #: The activations of the seed, the full sink last.
 ACTIVATIONS = (0.0, 1e-6, 1e-3, 1.0)
+
+
+def _activation_effect(activation):
+    """S(a) = 3a² − 2a³, the factor of everything a seed takes."""
+    return 3.0 * activation**2 - 2.0 * activation**3
 
 #: The seed's offset from the clump centre, in cells: off the centre, so that
 #: the gas it accretes has its centre of mass away from the seed, and within
@@ -92,9 +103,9 @@ def _accrete_at_each_activation():
 
 
 def test_accreted_mass_scales_with_activation():
-    """The mass a seed accretes is its activation times the mass a full sink
-    accretes at the same place; at activation 0 it takes nothing and leaves
-    the gas unchanged bit for bit."""
+    """The mass a seed accretes is S(a) times the mass a full sink accretes
+    at the same place; at activation 0 it takes nothing and leaves the gas
+    unchanged bit for bit."""
     primitive_state, seed, results, _, _, _ = _accrete_at_each_activation()
     full_gain = float(results[1.0][1].mass[0])
     assert full_gain > 0.0, "the full sink accreted nothing"
@@ -104,12 +115,12 @@ def test_accreted_mass_scales_with_activation():
         gain = float(new_seed.mass[0])
         np.testing.assert_allclose(
             gain,
-            activation * full_gain,
+            _activation_effect(activation) * full_gain,
             rtol=1e-12,
             atol=0.0,
             err_msg=(
                 f"at activation {activation} the seed accreted {gain}, not "
-                f"{activation} × {full_gain} of the full sink"
+                f"S({activation}) × {full_gain} of the full sink"
             ),
         )
 
@@ -123,10 +134,10 @@ def test_accreted_mass_scales_with_activation():
 
 
 def test_position_shift_vanishes_with_activation():
-    """A seed of activation a moves by a S / (a M + ε ρ_res ΔV), with S and M
-    the first moment and the mass of the gas a full sink takes: the shift goes
-    to 0 with a, and the mass ε ρ_res ΔV keeps a seed that takes little gas
-    from jumping to that gas' centre of mass."""
+    """A seed of activation a moves by S(a) D / (S(a) M + ε ρ_res ΔV), with D
+    and M the first moment and the mass of the gas a full sink takes: the
+    shift goes to 0 with a, and the mass ε ρ_res ΔV keeps a seed that takes
+    little gas from jumping to that gas' centre of mass."""
     _, seed, results, config, params, _ = _accrete_at_each_activation()
     position_update_mass = (
         config.sink_particle_config.position_update_mass
@@ -143,11 +154,15 @@ def test_position_shift_vanishes_with_activation():
 
     for activation in ACTIVATIONS[1:-1]:
         shift = np.asarray(results[activation][1].position[0] - seed.position[0])
+        effect = _activation_effect(activation)
         np.testing.assert_allclose(
             shift,
-            activation * first_moment / (activation * full_gain + position_update_mass),
+            effect * first_moment / (effect * full_gain + position_update_mass),
             rtol=1e-10,
-            err_msg=f"the shift at activation {activation} is not a S / (a M + ε ρ_res ΔV)",
+            # The shift is read back as the difference of two positions of
+            # about 0.5, each rounded to about 1e-16.
+            atol=1e-15,
+            err_msg=f"the shift at activation {activation} is not S(a) D / (S(a) M + ε ρ_res ΔV)",
         )
 
     smallest_shift = np.asarray(results[ACTIVATIONS[1]][1].position[0] - seed.position[0])
@@ -177,12 +192,15 @@ def test_accretion_conserves_mass_and_momentum_at_any_activation():
         new_primitive_state, new_seed = results[activation]
         density_after, momentum_after = mass_and_momentum_density(new_primitive_state)
 
+        touched = density_after != density_before
         gas_mass_lost = float(jnp.sum(density_before - density_after) * cell_volume)
         seed_mass_gain = float(new_seed.mass[0] - seed.mass[0])
         np.testing.assert_allclose(
             gas_mass_lost,
             seed_mass_gain,
             rtol=CONSERVATION_TOLERANCE,
+            atol=ROUNDING_TOLERANCE
+            * float(jnp.sum(jnp.where(touched, density_before, 0.0)) * cell_volume),
             err_msg=f"at activation {activation} the gas lost a different mass than the seed gained",
         )
 
@@ -196,7 +214,9 @@ def test_accretion_conserves_mass_and_momentum_at_any_activation():
             gas_momentum_lost,
             seed_momentum_gain,
             rtol=CONSERVATION_TOLERANCE,
-            atol=CONSERVATION_TOLERANCE * np.linalg.norm(seed_momentum_gain),
+            atol=ROUNDING_TOLERANCE
+            * float(jnp.max(jnp.sum(jnp.where(touched, jnp.abs(momentum_before), 0.0), axis=(1, 2, 3))))
+            * cell_volume,
             err_msg=(
                 f"at activation {activation} the gas lost a different momentum than the "
                 "seed gained"

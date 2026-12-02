@@ -6,30 +6,39 @@ Federrath et al. (2010), ApJ 713, 269, Section 2.2, made smooth
 Every cell holds an inactive seed from the start of the run, and a seed turns
 into a sink gradually. Once per time step every seed gets a creation weight
 w in [0, 1], the product of one factor per creation check, and its activation
-grows to max(a, w). A seed of activation 0 has no effect on anything; one of
-activation 1 is a sink. A seed is stored in a slot of ``SinkParticles`` from
+rises towards it, a ← a + min(max(w − a, 0), Δt / τ), with τ the activation
+time, so that the rise spans a physical time at every step size. A seed of
+activation 0 has no effect on anything; one of activation 1 is a sink. A seed is stored in a slot of ``SinkParticles`` from
 the step its activation first exceeds 0, with its cell as home cell; the
 inactive seed of the next generation then takes its place in that cell.
 
-The factors of seed s, at position y_s, are
+The factors of seed s, read at the centre x_c(s) of its home cell, are
 
-    f_ρ    = step_ω(ρ_s / ρ_res − 1), the seed's mass added to its density,
+    f_ρ    = step_ω(ρ_s / ρ_res − 1),
     f_conv = Π_k [1 − step_ω(−δ_k)], the six converging-flow velocities,
     f_φ    = 1 − step_ω((φ_s − min φ) / c_s²), with min φ the lowest
-             potential within r_acc of y_s, both without the potential of
-             the seed's own mass,
+             potential within r_acc of x_c(s),
     f_J    = step_ω(|E_grav| / (2 E_th + E_mag) − 1),
     f_b    = step_ω(|E_grav| / (E_th + E_kin + E_mag) − 1),
-    f_prox = Π_{s' ≠ s} [1 − a_s' K(|y_s' − y_s| − ℓ Δx)],
+    f_prox = Π_{s' ≠ s} [1 − S(a_s') K(|y_s' − y_s| − ℓ Δx)
+                          (1 − step_δ(1 − a_s' / f_s))],
     f_home = Π_{s'} [1 − c_s' K(|y_s' − x_c(s)| − ℓ Δx)], over the seeds s'
              that activated before s in its home cell c(s), with c_s' the
              claim of s' on its home cell,
 
-each exactly 0 where its hard check fails. A cell quantity is read at y_s
-with the cell weights h, and the control volume holds the gas within r_acc
-of y_s with the radial weights K, and its gravitational energy is measured
-from the soft maximum of the potential at the temperature ω c_s². Only the
-deepest cell of a control volume passes the potential-minimum check fully;
+each exactly 0 where its hard check fails, with f_s the product of the
+other factors, the seed's own weight, S(a) = 3a² − 2a³ the smooth step of an
+activation, flat at 0 and 1, and δ the merging width. A neighbour holds a
+seed back fully when its activation is at least the seed's own weight, and not at all below (1 − δ) times it, where it merges into the seed
+in the same call. The checks see the gas plus the seed's own mass and
+momentum, spread over its 27 TSC cells as in the potential, so that the
+gas a seed accretes still counts for its own checks, as if it had not
+taken it, and its accretion and motion barely change its weight; an
+inactive seed has no mass and sees the gas alone. A cell quantity is read
+at x_c(s) with the cell weights h, and the control volume holds this matter
+within r_acc of x_c(s) with the radial weights K, and its gravitational
+energy is measured from the soft maximum of the potential at the
+temperature ω c_s². Only the deepest cell of a control volume passes the potential-minimum check fully;
 f_φ falls to 0 over ω c_s² above it. The potential φ is that of the gas, of
 the seeds and of
 any external field. All activations are updated together, with those of the
@@ -48,9 +57,9 @@ After the activations and the new seeds, every seed merges into the more
 active seeds within its reach (``_sink_particle_merging.py``), giving up its
 claim on its home cell with what it gives.
 
-With every width at its hard limit (ω = ℓ = δ = 0), each factor is a hard
-check of Federrath et al. (2010), a seed becomes a full sink in the first
-step its cell passes them all, and no seed merges.
+With every width at its hard limit (ω = ℓ = δ = τ = 0), each factor is a
+hard check of Federrath et al. (2010), a seed becomes a full sink in the
+first step its cell passes them all, and no seed merges.
 
 Only gas in interior cells counts. A control volume wraps around periodic
 axes and ends at the edge of the box on non-periodic axes. Reflective walls
@@ -90,9 +99,9 @@ from astronomix.variable_registry.registered_variables import RegisteredVariable
 # astronomix functions
 from astronomix._geometry.boundaries import _axis_slice, _periodic_boundaries
 from astronomix._modules._gravity._gravity import _compute_total_potential
-from astronomix._modules._gravity._poisson_solver import _compute_gravitational_potential
 from astronomix._modules._sink_particles._sink_particle_dynamics import (
     _sink_density,
+    _tsc_offsets,
     _tsc_weights,
 )
 from astronomix._modules._sink_particles._sink_particle_helpers import (
@@ -111,6 +120,7 @@ from astronomix._modules._sink_particles._sink_particle_merging import _merge_se
 from astronomix._modules._sink_particles._sink_particle_smoothing import (
     _cell_weights,
     _radial_weight,
+    _safe_distance,
     _safe_divide,
     _smooth_step,
     _soft_maximum,
@@ -150,12 +160,6 @@ class CellQuantities(NamedTuple):
 
     #: |B|², or ``None`` without a magnetic field.
     magnetic_field_squared: Union[FIELD_TYPE, NoneType] = None
-
-    #: The self-gravity potential of a unit mass in the middle cell of the
-    #: grid. The Poisson solve is linear and does not depend on where a mass
-    #: sits, so a mass m in a cell c has m times this potential, shifted from
-    #: the middle cell to c.
-    unit_mass_potential: Union[FIELD_TYPE, NoneType] = None
 
 
 def _gas_quantities(
@@ -206,8 +210,8 @@ def _cell_quantities(
     registered_variables: RegisteredVariables,
 ) -> CellQuantities:
     """
-    The cell quantities of the creation checks, with two Poisson solves: of
-    the gas density plus the seeds' masses, and of a unit mass.
+    The cell quantities of the creation checks, with the potential of the
+    gas density plus the seeds' masses.
 
     Along each axis d, the converging-flow check compares the cell with its
     neighbours at ±1: δ = (v_d(0) − v_d(+1)) / c_s and (v_d(−1) − v_d(0)) / c_s,
@@ -258,19 +262,10 @@ def _cell_quantities(
             + primitive_state[registered_variables.magnetic_index.z] ** 2
         )
 
-    middle_cell = tuple(size // 2 for size in density.shape)
-    unit_mass_potential = _compute_gravitational_potential(
-        jnp.zeros_like(density).at[middle_cell].set(1.0 / config.grid_spacing**3),
-        config.grid_spacing,
-        config,
-        params.gravitational_constant,
-    )
-
     return cells._replace(
         potential=potential,
         converging_velocity=jnp.stack(converging_velocity),
         magnetic_field_squared=magnetic_field_squared,
-        unit_mass_potential=unit_mass_potential,
     )
 
 
@@ -307,9 +302,6 @@ class SlotNeighbourhood(NamedTuple):
 
     #: The cell weight h of each cell.
     cell_weight: jax.Array
-
-    #: The positions, shape (num_positions, 3).
-    position: jax.Array
 
 
 def _minimum_image(
@@ -392,7 +384,6 @@ def _slot_neighbourhood(
         distance_squared=distance_squared,
         radial_weight=radial_weight,
         cell_weight=cell_weight,
-        position=position,
     )
 
 
@@ -437,14 +428,17 @@ class SlotChecks(NamedTuple):
     #: edge has no cell to read its values from.
     has_cells: jax.Array
 
-    #: ρ / ρ_res, with the seed's own mass added to its density.
+    #: ρ / ρ_res.
     density_ratio: jax.Array
+
+    #: ρ_res.
+    density_threshold: jax.Array
 
     #: The six converging-flow velocities δ_k, shape (num_positions, 6).
     converging_velocity: jax.Array
 
     #: (φ − min φ) / c_s², the height above the lowest potential of the
-    #: control volume, both without the potential of the seed's own mass.
+    #: control volume.
     potential_height: jax.Array
 
     #: |E_grav| / (2 E_th + E_mag).
@@ -481,69 +475,88 @@ def _read_at_positions(
     )
 
 
-def _own_potential(
-    neighbourhood: SlotNeighbourhood,
+def _own_density(
+    cell_coordinates: jax.Array,
+    position: jax.Array,
     mass: jax.Array,
-    unit_mass_potential: FIELD_TYPE,
+    grid_shape: tuple,
     config: SimulationConfig,
 ) -> jax.Array:
     """
-    The potential of the seed at each position at the cells around it: its
-    mass spread over its 27 TSC cells, as in the Poisson solve of
-    ``_cell_quantities``, each share with the potential of a unit mass at the
-    offset of the cell from it.
+    The density of each seed's own mass at a set of cells: its mass spread
+    over its 27 TSC cells, as in the potential of ``_cell_quantities``.
 
     Args:
-        neighbourhood: The cells around each position.
-        mass: The mass of the seed at each position, shape (num_positions,).
-        unit_mass_potential: The potential of a unit mass in the middle cell
-            of the (padded) grid.
+        cell_coordinates: The cells of each seed, counted from the first
+            interior cell, shape (num_positions, num_cells, 3).
+        position: The position of each seed, shape (num_positions, 3).
+        mass: The mass of each seed, shape (num_positions,).
+        grid_shape: The shape of a (padded) field.
         config: The simulation configuration.
 
     Returns:
-        The potential, shape (num_positions, num_offsets).
+        The density, shape (num_positions, num_cells).
     """
-    grid_shape = unit_mass_potential.shape
     is_periodic, _ = _periodic_box(config)
-    tsc_indices, tsc_weights = _tsc_weights(neighbourhood.position, grid_shape, config)
-    unit_index = []
+    _, tsc_weights = _tsc_weights(position, grid_shape, config)
+    containing_cell = jnp.floor(position / config.grid_spacing).astype(jnp.int32)
+    offset = cell_coordinates - containing_cell[:, None, :]
+    wrapped_offset = []
     for axis in range(3):
-        offset = neighbourhood.cell_indices[axis][:, :, None] - tsc_indices[axis][:, None, :]
+        axis_offset = offset[..., axis]
         if is_periodic[axis]:
-            # Along a periodic axis both sets of cells wrap around the
-            # interior, so the offset is taken to its nearest periodic copy.
             num_interior_cells = grid_shape[axis] - 2 * config.num_ghost_cells
-            offset = (
-                jnp.mod(offset + num_interior_cells // 2, num_interior_cells)
+            axis_offset = (
+                jnp.mod(axis_offset + num_interior_cells // 2, num_interior_cells)
                 - num_interior_cells // 2
             )
-        unit_index.append(grid_shape[axis] // 2 + offset)
-    return mass[:, None] * jnp.sum(
-        tsc_weights[:, None, :] * unit_mass_potential[tuple(unit_index)],
-        axis=-1,
+        wrapped_offset.append(axis_offset)
+    offset = jnp.stack(wrapped_offset, axis=-1)
+    is_tsc_cell = jnp.all(jnp.abs(offset) <= 1, axis=-1)
+
+    # The place of each offset (i, j, k) in the list of _tsc_offsets, at
+    # 9 (i + 1) + 3 (j + 1) + (k + 1).
+    tsc_offsets = _tsc_offsets()
+    place = np.zeros(27, dtype=np.int32)
+    place[(tsc_offsets + 1) @ np.array([9, 3, 1])] = np.arange(27)
+    tsc_place = jnp.asarray(place)[(jnp.clip(offset, -1, 1) + 1) @ jnp.array([9, 3, 1])]
+    weight = jnp.take_along_axis(tsc_weights, tsc_place, axis=1)
+    return jnp.where(
+        is_tsc_cell,
+        mass[:, None] * weight / config.grid_spacing**3,
+        0.0,
     )
 
 
 def _slot_checks(
     neighbourhood: SlotNeighbourhood,
     mass: jax.Array,
+    position: jax.Array,
+    velocity: jax.Array,
     cells: CellQuantities,
     config: SimulationConfig,
 ) -> SlotChecks:
     """
-    The quantities of the creation checks at a set of positions.
+    The quantities of the creation checks of a set of seeds, each read at a
+    point.
 
-    A cell quantity q is read at a position as Σ h q / Σ h. The control
-    volume holds the gas within r_acc, each cell with the mass M = K ρ ΔV;
+    The checks see the gas plus the seed's own mass and momentum, spread over
+    its 27 TSC cells (``_own_density``): in a cell, the density ρ + ρ_own and
+    the velocity (ρ v + ρ_own v_s) / (ρ + ρ_own), and the own mass has the
+    sound speed of the cell. The potential holds every seed already. A cell
+    quantity q is read at the point as Σ h q / Σ h. The control volume holds
+    this matter within r_acc, each cell with the mass M = K (ρ + ρ_own) ΔV;
     its gravitational energy is measured from the soft maximum of the
-    potential, at the temperature ω c_s² with c_s² read at the position. The
+    potential, at the temperature ω c_s² with c_s² read at the point. The
     potential height is measured from the lowest potential of the cells with
-    K > 0, on the potential without that of the seed's own mass.
+    K > 0.
 
     Args:
-        neighbourhood: The cells around each position.
-        mass: The mass of the seed at each position, added to its density
-            and left out of its potential height, shape (num_positions,).
+        neighbourhood: The cells around the point of each seed.
+        mass: The mass of each seed, shape (num_positions,); 0 reads the gas
+            alone.
+        position: The position of each seed, shape (num_positions, 3).
+        velocity: The velocity of each seed, shape (num_positions, 3).
         cells: The cell quantities.
         config: The simulation configuration.
 
@@ -552,35 +565,71 @@ def _slot_checks(
     """
     check_width = config.sink_particle_config.check_width
     cell_volume = config.grid_spacing**3
+    grid_shape = cells.density.shape
     cell_indices = neighbourhood.cell_indices
     radial_weight = neighbourhood.radial_weight
+    cell_coordinates = jnp.stack(cell_indices, axis=-1) - config.num_ghost_cells
 
-    def read(field):
-        return _read_at_positions(field, neighbourhood)
+    def read(values):
+        """Σ h q / Σ h for q given on the cells of the neighbourhood."""
+        return _safe_divide(
+            jnp.sum(neighbourhood.cell_weight * values, axis=-1),
+            jnp.sum(neighbourhood.cell_weight, axis=-1),
+        )
 
-    density = read(cells.density) + mass / cell_volume
-    density_threshold = read(cells.density_threshold)
-    sound_speed_squared = read(cells.sound_speed_squared)
-    converging_velocity = jnp.stack(
-        [read(component) for component in cells.converging_velocity],
-        axis=-1,
-    )
+    def matter_at(shift):
+        """The density of the gas and the seed's own mass, and the shift of
+        the velocity from that of the gas, at the cells of the neighbourhood
+        moved by ``shift`` cells."""
+        indices = tuple(index + step for index, step in zip(cell_indices, shift))
+        own_density = _own_density(
+            cell_coordinates + jnp.asarray(shift, dtype=cell_coordinates.dtype),
+            position,
+            mass,
+            grid_shape,
+            config,
+        )
+        density = cells.density[indices] + own_density
+        velocity_shift = _safe_divide(own_density, density)[..., None] * (
+            velocity[:, None, :] - cells.velocity[indices]
+        )
+        return density, velocity_shift
 
-    # The potential-minimum check leaves out the seed's own mass, which would
-    # otherwise make the minimum it is tested against.
+    density_in_reach, velocity_shift = matter_at((0, 0, 0))
+    density = read(density_in_reach)
+    density_threshold = read(cells.density_threshold[cell_indices])
+    sound_speed_squared = read(cells.sound_speed_squared[cell_indices])
+
+    # δ_k of the gas plus the own mass: the gas's δ_k plus the difference of
+    # the velocity shifts between the cell and its neighbour, over c_s.
+    sound_speed_in_reach = jnp.sqrt(cells.sound_speed_squared[cell_indices])
+    converging_velocity = []
+    for axis in range(3):
+        step = tuple(int(d == axis) for d in range(3))
+        _, shift_at_plus_one = matter_at(step)
+        _, shift_at_minus_one = matter_at(tuple(-d for d in step))
+        gas_plus = cells.converging_velocity[2 * axis][cell_indices]
+        gas_minus = cells.converging_velocity[2 * axis + 1][cell_indices]
+        converging_velocity.append(
+            read(
+                gas_plus
+                + (velocity_shift[..., axis] - shift_at_plus_one[..., axis])
+                / sound_speed_in_reach
+            )
+        )
+        converging_velocity.append(
+            read(
+                gas_minus
+                + (shift_at_minus_one[..., axis] - velocity_shift[..., axis])
+                / sound_speed_in_reach
+            )
+        )
+    converging_velocity = jnp.stack(converging_velocity, axis=-1)
+
     potential_in_reach = cells.potential[cell_indices]
-    potential_without_seed = potential_in_reach - _own_potential(
-        neighbourhood,
-        mass,
-        cells.unit_mass_potential,
-        config,
-    )
-    potential = _safe_divide(
-        jnp.sum(neighbourhood.cell_weight * potential_without_seed, axis=-1),
-        jnp.sum(neighbourhood.cell_weight, axis=-1),
-    )
+    potential = read(potential_in_reach)
     minimum_potential = jnp.min(
-        jnp.where(radial_weight > 0.0, potential_without_seed, jnp.inf),
+        jnp.where(radial_weight > 0.0, potential_in_reach, jnp.inf),
         axis=-1,
     )
     minimum_potential = jnp.where(jnp.isfinite(minimum_potential), minimum_potential, 0.0)
@@ -595,9 +644,9 @@ def _slot_checks(
     if cells.magnetic_field_squared is not None:
         magnetic_field_squared = cells.magnetic_field_squared[cell_indices]
     energies = _control_volume_energies(
-        radial_weight * cells.density[cell_indices] * cell_volume,
+        radial_weight * density_in_reach * cell_volume,
         radial_weight * cell_volume,
-        cells.velocity[cell_indices],
+        cells.velocity[cell_indices] + velocity_shift,
         cells.sound_speed_squared[cell_indices],
         magnetic_field_squared,
         maximum_potential[:, None] - potential_in_reach,
@@ -606,6 +655,7 @@ def _slot_checks(
     return SlotChecks(
         has_cells=jnp.sum(neighbourhood.cell_weight, axis=-1) > 0.0,
         density_ratio=_safe_divide(density, density_threshold),
+        density_threshold=density_threshold,
         converging_velocity=converging_velocity,
         potential_height=_safe_divide(
             potential - minimum_potential,
@@ -633,8 +683,8 @@ def _slot_checks(
 
 
 class CreationFactors(NamedTuple):
-    """The factors of the creation weight of each seed, each of shape
-    (num_positions,), in [0, 1]."""
+    """The factors of the creation weight of each seed but f_prox, each of
+    shape (num_positions,), in [0, 1]."""
 
     #: f_ρ = step_ω(ρ / ρ_res − 1).
     density: jax.Array
@@ -651,9 +701,6 @@ class CreationFactors(NamedTuple):
     #: f_b = step_ω(bound ratio − 1).
     bound_state: jax.Array
 
-    #: f_prox, from the active seeds around.
-    proximity: jax.Array
-
     #: f_home, from the earlier seeds of the home cell.
     home: jax.Array
 
@@ -667,14 +714,16 @@ def _exclusion_factor(
     """
     Π [1 − s K(d − ℓ Δx)] over the seeds that count, with s the strength of
     each seed: 0 where a seed of strength 1 lies within r_acc, 1 where every
-    seed that counts lies farther than r_acc + ℓ Δx. With the activations as
-    strengths this is f_prox, with the claims on the home cell as strengths
-    and the distances from the home cell it is f_home.
+    seed that counts lies farther than r_acc + ℓ Δx. With the hold of each
+    seed as strength this is f_prox (``_proximity_factor``), with the claims
+    on the home cell as strengths and the distances from the home cell it is
+    f_home.
 
     Args:
         distance_squared: The squared distance d² to each seed, shape
             (num_positions, num_slots).
-        strength: The strength s of each seed, shape (num_slots,).
+        strength: The strength s of each seed, shape (num_slots,), or of
+            each seed on each position, shape (num_positions, num_slots).
         counts: Whether each seed counts, shape (num_positions, num_slots).
         config: The simulation configuration.
 
@@ -690,23 +739,60 @@ def _exclusion_factor(
         spatial_width,
     )
     return jnp.prod(
-        jnp.where(counts, 1.0 - strength[None, :] * shifted_radial_weight, 1.0),
+        jnp.where(counts, 1.0 - strength * shifted_radial_weight, 1.0),
         axis=-1,
     )
 
 
+def _proximity_factor(
+    distance_squared: jax.Array,
+    activation: jax.Array,
+    own_weight: jax.Array,
+    counts: jax.Array,
+    config: SimulationConfig,
+) -> jax.Array:
+    """
+    f_prox = Π [1 − S(a') K(d − ℓ Δx) (1 − step_δ(1 − a' / f))] over the
+    seeds that count, with a' their activations, S(a') = 3a'² − 2a'³, f the
+    own weight of the seed it is computed for and δ the merging width. A
+    neighbour holds a seed back by S(a') when its activation is at least the
+    seed's own weight, and not at all below (1 − δ) times it, where it merges into the
+    seed in the same call; a seed is then not held back by a seed it takes
+    in. A neighbour of activation 1 holds back every seed within r_acc
+    fully.
+
+    Args:
+        distance_squared: The squared distance d² to each seed, shape
+            (num_positions, num_slots).
+        activation: The activation a' of each seed, shape (num_slots,).
+        own_weight: The own weight f at each position, shape
+            (num_positions,).
+        counts: Whether each seed counts, shape (num_positions, num_slots).
+        config: The simulation configuration.
+
+    Returns:
+        f_prox, shape (num_positions,).
+    """
+    hold = _smooth_step(activation, 1.0)[None, :] * (
+        1.0
+        - _smooth_step(
+            1.0 - _safe_divide(activation[None, :], own_weight[:, None]),
+            config.sink_particle_config.merging_width,
+        )
+    )
+    return _exclusion_factor(distance_squared, hold, counts, config)
+
+
 def _creation_factors(
     checks: SlotChecks,
-    proximity: jax.Array,
     home: jax.Array,
     config: SimulationConfig,
 ) -> CreationFactors:
     """
-    The factors of the creation weight of a set of seeds.
+    The factors of the creation weight of a set of seeds but f_prox.
 
     Args:
         checks: The quantities of the checks at every seed.
-        proximity: f_prox of every seed.
         home: f_home of every seed.
         config: The simulation configuration.
 
@@ -723,25 +809,25 @@ def _creation_factors(
         potential_minimum=1.0 - _smooth_step(checks.potential_height, check_width),
         jeans_instability=_smooth_step(checks.jeans_ratio - 1.0, check_width),
         bound_state=_smooth_step(checks.bound_ratio - 1.0, check_width),
-        proximity=proximity,
         home=home,
     )
 
 
-def _creation_weight(
+def _own_weight(
     checks: SlotChecks,
     factors: CreationFactors,
 ) -> jax.Array:
     """
-    The creation weight w, the product of the factors; 0 for a seed without
-    a cell to read its values from.
+    The own weight f of a set of seeds, the product of every factor of the
+    creation weight but f_prox; 0 for a seed without a cell to read its
+    values from. The creation weight is w = f f_prox.
 
     Args:
         checks: The quantities of the checks at every seed.
         factors: The factors of every seed.
 
     Returns:
-        w, shape (num_positions,).
+        f, shape (num_positions,).
     """
     return jnp.where(
         checks.has_cells,
@@ -750,10 +836,45 @@ def _creation_weight(
         * factors.potential_minimum
         * factors.jeans_instability
         * factors.bound_state
-        * factors.proximity
         * factors.home,
         0.0,
     )
+
+
+def _raised_activation(
+    activation: jax.Array,
+    weight: jax.Array,
+    density_threshold: jax.Array,
+    time_step: jax.Array,
+    config: SimulationConfig,
+    params: SimulationParams,
+) -> jax.Array:
+    """
+    The activation after one step, a + min(max(w − a, 0), Δt / τ), with
+    τ = κ (3π / (32 G ρ_res))^½ and κ the activation time in free-fall times
+    at the density threshold; max(a, w) for κ = 0.
+
+    Args:
+        activation: The activation a before the step.
+        weight: The creation weight w.
+        density_threshold: ρ_res at each seed.
+        time_step: The time step Δt.
+        config: The simulation configuration.
+        params: The simulation parameters.
+
+    Returns:
+        The new activation, with the shape of ``activation``.
+    """
+    activation_time = config.sink_particle_config.activation_time
+    if activation_time == 0.0:
+        return jnp.maximum(activation, weight)
+    # 1 / t_ff = (32 G ρ_res / (3π))^½, 0 where ρ_res = 0, with a finite
+    # derivative there.
+    inverse_free_fall_time = _safe_distance(
+        32.0 * params.gravitational_constant * density_threshold / (3.0 * jnp.pi)
+    )
+    largest_rise = time_step * inverse_free_fall_time / activation_time
+    return activation + jnp.minimum(jnp.maximum(weight - activation, 0.0), largest_rise)
 
 
 # -------------------------------------------------------------
@@ -984,16 +1105,18 @@ def _form_sink_particles(
     config: SimulationConfig,
     params: SimulationParams,
     registered_variables: RegisteredVariables,
+    time_step: jax.Array,
 ) -> SinkParticles:
     """
-    Raise the activation of every active seed to its creation weight, store
-    the inactive seeds whose weight is above 0 in free slots, and merge every
-    seed into the more active seeds within its reach.
+    Raise the activation of every active seed towards its creation weight,
+    store the inactive seeds whose weight is above 0 in free slots, and merge
+    every seed into the more active seeds within its reach.
 
-    An active seed gets w at its position, with its own mass added to its
-    density, and a ← max(a, w). An inactive seed sits at the centre of its
-    cell with no mass. When its weight is above 0 it takes the next free
-    slot, with activation w, its cell as home cell, the number of active
+    An active seed gets w at the centre of its home cell, on the gas plus its
+    own mass and momentum, and its activation rises towards w by at most
+    Δt / τ (``_raised_activation``). An inactive seed sits at the centre of
+    its cell with no mass. When its weight is above 0 it takes the next free
+    slot, with activation min(w, Δt / τ), its cell as home cell, the number of active
     seeds of that home cell as generation, its whole claim on that cell, and
     the centre-of-mass velocity of its control volume (Eq. 12). It gets its
     mass from the merging and from the accretion step that follows. All
@@ -1005,6 +1128,7 @@ def _form_sink_particles(
         config: The simulation configuration.
         params: The simulation parameters.
         registered_variables: The registered variables.
+        time_step: The time step Δt.
 
     Returns:
         The sink particles with the new activations, the new seeds and the
@@ -1031,23 +1155,17 @@ def _form_sink_particles(
     # ============== ↓ Weights of the active seeds ↓ ==============
     # -------------------------------------------------------------
 
+    home_cell = sink_particles.home_cell
     slot_checks = _slot_checks(
-        _slot_neighbourhood(sink_particles.position, grid_shape, config),
+        _slot_neighbourhood((home_cell + 0.5) * grid_spacing, grid_shape, config),
         sink_particles.mass,
+        sink_particles.position,
+        sink_particles.velocity,
         cells,
         config,
     )
-    is_other_active_seed = is_active[None, :] & ~jnp.eye(max_num_sinks, dtype=bool)
-    slot_proximity = _exclusion_factor(
-        _separation_squared(sink_particles.position, sink_particles.position, config),
-        activation,
-        is_other_active_seed,
-        config,
-    )
-
     # The earlier seeds of each seed's home cell: active, with the same home
     # cell and a lower generation.
-    home_cell = sink_particles.home_cell
     generation = sink_particles.generation
     is_earlier_seed_of_home = (
         is_active[None, :]
@@ -1065,11 +1183,29 @@ def _form_sink_particles(
         config,
     )
 
-    slot_weight = _creation_weight(
+    slot_own_weight = _own_weight(
         slot_checks,
-        _creation_factors(slot_checks, slot_proximity, slot_home, config),
+        _creation_factors(slot_checks, slot_home, config),
     )
-    new_activation = jnp.where(is_active, jnp.maximum(activation, slot_weight), 0.0)
+    slot_weight = slot_own_weight * _proximity_factor(
+        _separation_squared(sink_particles.position, sink_particles.position, config),
+        activation,
+        slot_own_weight,
+        is_active[None, :] & ~jnp.eye(max_num_sinks, dtype=bool),
+        config,
+    )
+    new_activation = jnp.where(
+        is_active,
+        _raised_activation(
+            activation,
+            slot_weight,
+            slot_checks.density_threshold,
+            time_step,
+            config,
+            params,
+        ),
+        0.0,
+    )
 
     # -------------------------------------------------------------
     # ============== ↑ Weights of the active seeds ↑ ==============
@@ -1126,18 +1262,14 @@ def _form_sink_particles(
     candidate_checks = _slot_checks(
         _slot_neighbourhood(candidate_positions, grid_shape, config),
         jnp.zeros(max_num_candidates, dtype=candidate_positions.dtype),
+        candidate_positions,
+        jnp.zeros_like(candidate_positions),
         cells,
         config,
     )
     distance_squared_to_seeds = _separation_squared(
         candidate_positions,
         sink_particles.position,
-        config,
-    )
-    candidate_proximity = _exclusion_factor(
-        distance_squared_to_seeds,
-        activation,
-        jnp.broadcast_to(is_active[None, :], distance_squared_to_seeds.shape),
         config,
     )
     # Every active seed of a listed cell activated before its inactive seed.
@@ -1151,20 +1283,31 @@ def _form_sink_particles(
         is_seed_of_cell,
         config,
     )
+    candidate_own_weight = _own_weight(
+        candidate_checks,
+        _creation_factors(candidate_checks, candidate_home, config),
+    )
     candidate_weight = jnp.where(
         candidate_is_valid,
-        _creation_weight(
-            candidate_checks,
-            _creation_factors(
-                candidate_checks,
-                candidate_proximity,
-                candidate_home,
-                config,
-            ),
+        candidate_own_weight
+        * _proximity_factor(
+            distance_squared_to_seeds,
+            activation,
+            candidate_own_weight,
+            jnp.broadcast_to(is_active[None, :], distance_squared_to_seeds.shape),
+            config,
         ),
         0.0,
     )
-    is_new_seed = candidate_weight > 0.0
+    candidate_activation = _raised_activation(
+        jnp.zeros_like(candidate_weight),
+        candidate_weight,
+        candidate_checks.density_threshold,
+        time_step,
+        config,
+        params,
+    )
+    is_new_seed = candidate_activation > 0.0
 
     # -------------------------------------------------------------
     # ========== ↑ Stage 2: weights of the listed seeds ↑ =========
@@ -1195,7 +1338,7 @@ def _form_sink_particles(
             candidate_checks.center_of_mass_velocity,
             mode="drop",
         ),
-        activation=new_activation.at[slot].set(candidate_weight, mode="drop"),
+        activation=new_activation.at[slot].set(candidate_activation, mode="drop"),
         home_cell=home_cell.at[slot].set(
             candidate_cell.astype(home_cell.dtype),
             mode="drop",

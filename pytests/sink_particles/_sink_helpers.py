@@ -71,7 +71,13 @@ HARD_LIMIT = dict(
     sharing_sharpness=float("inf"),
     position_update_mass=0.0,
     merging_width=0.0,
+    activation_time=0.0,
 )
+
+#: A time step longer than the activation time of every setup of these
+#: tests, so that one call of the formation raises an activation to its
+#: creation weight.
+LONG_TIME_STEP = 1.0
 
 
 def _setup(
@@ -176,7 +182,14 @@ def _density_threshold(config, params):
     )
 
 
-def _update_sinks_once(state, config, params, registered_variables, sink_particles=None):
+def _update_sinks_once(
+    state,
+    config,
+    params,
+    registered_variables,
+    sink_particles=None,
+    time_step=LONG_TIME_STEP,
+):
     """Apply one formation and accretion step, as in a time step, by default
     starting from no sinks.
 
@@ -191,6 +204,7 @@ def _update_sinks_once(state, config, params, registered_variables, sink_particl
         config,
         params,
         registered_variables,
+        time_step,
     )
     return _accrete_gas(
         state.primitive_state,

@@ -11,8 +11,12 @@ centre has an activation that rises continuously from 0 to 1 across the band
 of the Jeans factor, and inside the band ``jax.grad`` of that activation
 agrees with a finite difference.
 
-In the same clump, the potential-minimum check of a seed with mass is made
-on the potential without the seed's own mass.
+In the same clump, a seed is not held back by a less active neighbour that
+merges into it; a seed that holds gas taken from its TSC cells has the
+checks and the weight of that gas before it took it; and the activation
+rises towards the weight by at most Δt / τ per call. The other tests take a
+time step longer than τ, so that one call raises the activation to the
+weight.
 """
 
 # general
@@ -29,9 +33,11 @@ import jax
 import jax.numpy as jnp
 
 # astronomix functions
+from astronomix._modules._sink_particles._sink_particle_dynamics import _tsc_weights
 from astronomix._modules._sink_particles._sink_particle_formation import (
     _cell_quantities,
     _form_sink_particles,
+    _proximity_factor,
     _slot_checks,
     _slot_neighbourhood,
 )
@@ -40,7 +46,14 @@ from astronomix._modules._sink_particles._sink_particle_helpers import (
 )
 
 # sink particle test helpers
-from _sink_helpers import CELL_SIZE, NUM_CELLS, SETTINGS, _density_threshold, _setup
+from _sink_helpers import (
+    CELL_SIZE,
+    LONG_TIME_STEP,
+    NUM_CELLS,
+    SETTINGS,
+    _density_threshold,
+    _setup,
+)
 
 pytestmark = pytest.mark.x64
 
@@ -61,12 +74,37 @@ LARGEST_ACTIVATION_STEP = 0.3
 #: The step of the central finite difference, in overdensity.
 FINITE_DIFFERENCE_STEP = 1e-3
 
-#: Two seeds near the clump centre: the one whose potential height is
-#: checked, off the cell centres, and another within its reach, whose mass
-#: stays in the potential. Each: offset from the centre of the central cell
-#: in cells, mass, activation.
-CHECKED_SEED = ((0.3, 0.2, -0.1), 0.05, 0.5)
-OTHER_SEED = ((1.5, 0.0, 0.0), 0.03, 0.3)
+#: A massless neighbour of the seed at the clump centre, within r_acc of it:
+#: its offset from the centre of the central cell in cells, and its
+#: activation in the weak case, far below the centre's own weight of 1.
+NEIGHBOUR_OFFSET_IN_CELLS = (1.2, 0.0, 0.0)
+WEAK_NEIGHBOUR_ACTIVATION = 0.05
+
+#: The own weight of the seed whose f_prox is scanned against the activation
+#: of its neighbour.
+SCANNED_OWN_WEIGHT = 0.8
+
+#: The seed that holds gas taken from its TSC cells: its offset from the
+#: centre of the central cell in cells, its mass as a share of the largest
+#: mass its cells can give, and the uniform velocity of the gas and the
+#: seed in units of c_s.
+GAS_TAKING_SEED_OFFSET_IN_CELLS = (0.3, -0.2, 0.1)
+TAKEN_SHARE = 0.5
+BULK_VELOCITY = (0.3, -0.2, 0.1)
+
+#: A small activation of the gas-taking seed, so that it is active and one
+#: call raises it to its weight.
+SMALL_ACTIVATION = 1e-6
+
+#: The relative tolerance of the comparison of the gas-taking seed with the
+#: gas before it took it: the two Poisson solves see the same total density
+#: up to rounding.
+GAS_TAKING_TOLERANCE = 1e-9
+
+#: The number of formation calls of the activation-rate test, each with the
+#: time step τ / ACTIVATION_RATE_STEPS_PER_TIME.
+ACTIVATION_RATE_CALLS = 12
+ACTIVATION_RATE_STEPS_PER_TIME = 10
 
 
 @cache
@@ -106,6 +144,7 @@ def _form_at(peak_overdensity):
         config,
         params,
         registered_variables,
+        LONG_TIME_STEP,
     )
     return sink_particles
 
@@ -119,6 +158,8 @@ def _jeans_ratio_at_center(peak_overdensity):
     checks = _slot_checks(
         _slot_neighbourhood(center[None, :], primitive_state.shape[1:], config),
         jnp.zeros(1, dtype=primitive_state.dtype),
+        center[None, :],
+        jnp.zeros((1, 3), dtype=primitive_state.dtype),
         _cell_quantities(primitive_state, empty, config, params, registered_variables),
         config,
     )
@@ -221,43 +262,254 @@ def test_activation_gradient_matches_finite_difference():
         )
 
 
-def test_potential_height_leaves_out_the_seeds_own_mass():
-    """The potential height of a seed with mass, with its own potential
-    subtracted from that of the gas and both seeds, equals the height on a
-    Poisson solve without its mass, the other seed's mass kept in both; with
-    its own mass kept, the height would differ."""
+def _form_with_neighbour(neighbour_activation):
+    """One call of ``_form_sink_particles`` on the clump at the top of the
+    Jeans scan, where the centre's own weight is 1, with a massless seed of
+    the given activation in slot 0, ``NEIGHBOUR_OFFSET_IN_CELLS`` from the
+    centre and with its cell as home cell."""
     state_at, config, params, registered_variables = _clump()
-    primitive_state = state_at(JEANS_SCAN[len(JEANS_SCAN) // 2])
+    primitive_state = state_at(JEANS_SCAN[-1])
     dtype = primitive_state.dtype
-    center = (jnp.asarray(CENTER_CELL, dtype=dtype) + 0.5) * CELL_SIZE
+    position = (
+        jnp.asarray(CENTER_CELL, dtype=dtype) + 0.5 + jnp.asarray(NEIGHBOUR_OFFSET_IN_CELLS, dtype=dtype)
+    ) * CELL_SIZE
     seeds = _empty_sink_particles(config, dtype)
-    for slot, (offset, mass, activation) in enumerate((CHECKED_SEED, OTHER_SEED)):
-        seeds = seeds._replace(
-            mass=seeds.mass.at[slot].set(mass),
-            position=seeds.position.at[slot].set(
-                center + jnp.asarray(offset, dtype=dtype) * CELL_SIZE
-            ),
-            activation=seeds.activation.at[slot].set(activation),
-        )
-    neighbourhood = _slot_neighbourhood(seeds.position[:1], primitive_state.shape[1:], config)
-
-    def potential_height(sink_particles, checked_mass):
-        cells = _cell_quantities(primitive_state, sink_particles, config, params, registered_variables)
-        checks = _slot_checks(neighbourhood, jnp.asarray([checked_mass], dtype=dtype), cells, config)
-        return float(checks.potential_height[0])
-
-    subtracted = potential_height(seeds, CHECKED_SEED[1])
-    without_seed = potential_height(seeds._replace(mass=seeds.mass.at[0].set(0.0)), 0.0)
-    kept = potential_height(seeds, 0.0)
-
-    np.testing.assert_allclose(
-        subtracted,
-        without_seed,
-        rtol=1e-9,
-        atol=1e-10,
-        err_msg="the potential height of the seed differs from that on a solve without its mass",
+    seeds = seeds._replace(
+        position=seeds.position.at[0].set(position),
+        activation=seeds.activation.at[0].set(neighbour_activation),
+        home_cell=seeds.home_cell.at[0].set(
+            jnp.floor(position / CELL_SIZE).astype(seeds.home_cell.dtype)
+        ),
+        home_claim=seeds.home_claim.at[0].set(1.0),
     )
-    assert abs(kept - without_seed) > 1e-3, (
-        f"the seed's own mass changes its potential height by only {abs(kept - without_seed):.2e}, "
-        "so the test does not tell the two apart"
+    return _form_sink_particles(
+        primitive_state, seeds, config, params, registered_variables, LONG_TIME_STEP
+    )
+
+
+def test_seed_is_not_held_back_by_a_weaker_neighbour():
+    """At the clump centre the own weight is 1. With a neighbour of
+    activation 0.05 within r_acc, the seed at the centre activates fully and
+    takes the neighbour in, in the same call; with a neighbour of activation
+    1, no seed forms at the centre."""
+    weak = _form_with_neighbour(WEAK_NEIGHBOUR_ACTIVATION)
+    active = np.nonzero(np.asarray(weak.activation) > 0.0)[0].tolist()
+    assert active == [1], (
+        f"with a neighbour of activation {WEAK_NEIGHBOUR_ACTIVATION}, slots {active} are active, "
+        "not only the new seed's slot 1 with the neighbour merged into it"
+    )
+    assert tuple(weak.home_cell[1].tolist()) == CENTER_CELL, (
+        f"the new seed has home cell {weak.home_cell[1].tolist()}, not the centre cell {CENTER_CELL}"
+    )
+    assert float(weak.activation[1]) == 1.0, (
+        f"the seed at the centre has activation {float(weak.activation[1])}, not its own weight 1: "
+        "the weaker neighbour held it back"
+    )
+
+    full = _form_with_neighbour(1.0)
+    active = np.nonzero(np.asarray(full.activation) > 0.0)[0].tolist()
+    assert active == [0] and float(full.activation[0]) == 1.0, (
+        f"with a neighbour of activation 1, slots {active} are active with activations "
+        f"{np.asarray(full.activation)[active]}, not only the neighbour at activation 1"
+    )
+
+
+def test_proximity_factor_is_continuous_in_the_activation_ratio():
+    """f_prox of a seed of own weight 0.8, with one neighbour within r_acc,
+    as the neighbour's activation a' crosses the band of a' / f from 1 − δ
+    to 1: 1 below the band, 1 − S(a') above it, with S(a') = 3a'² − 2a'³,
+    falling continuously and monotonically in between, where ``jax.grad``
+    agrees with a finite difference."""
+    _, config, _, _ = _clump()
+    merging_width = config.sink_particle_config.merging_width
+    distance_squared = jnp.asarray([[(NEIGHBOUR_OFFSET_IN_CELLS[0] * CELL_SIZE) ** 2]])
+    counts = jnp.asarray([[True]])
+
+    def factor(neighbour_activation):
+        return _proximity_factor(
+            distance_squared,
+            jnp.reshape(neighbour_activation, (1,)),
+            jnp.asarray([SCANNED_OWN_WEIGHT]),
+            counts,
+            config,
+        )[0]
+
+    band = ((1.0 - merging_width) * SCANNED_OWN_WEIGHT, SCANNED_OWN_WEIGHT)
+    values = np.linspace(band[0] - 0.05, band[1] + 0.05, 41)
+    factors = np.array([float(factor(value)) for value in values])
+
+    below, above = values <= band[0], values >= band[1]
+    np.testing.assert_array_equal(
+        factors[below], 1.0, err_msg="a neighbour below the band holds the seed back"
+    )
+    np.testing.assert_allclose(
+        factors[above],
+        1.0 - (3.0 * values[above] ** 2 - 2.0 * values[above] ** 3),
+        rtol=1e-12,
+        err_msg="a neighbour above the band does not hold the seed back by S(a')",
+    )
+    assert np.all(np.diff(factors) <= 0.0), f"f_prox does not fall monotonically: {factors}"
+    # d f_prox / d a' is at most max(S') + S(a') max(step') / f, with
+    # max(S') = 1.5, S ≤ 1 and max(step') = 1.5 / δ.
+    largest_step = (1.5 + 1.5 / (merging_width * SCANNED_OWN_WEIGHT)) * (values[1] - values[0])
+    assert np.max(np.abs(np.diff(factors))) <= largest_step * (1.0 + 1e-9), (
+        f"f_prox changes by {np.max(np.abs(np.diff(factors)))} between neighbouring values, "
+        f"more than the {largest_step} its slope allows"
+    )
+
+    gradient = jax.grad(factor)
+    for value in np.linspace(*band, 5)[1:-1]:
+        step = 1e-6 * (band[1] - band[0])
+        finite_difference = (float(factor(value + step)) - float(factor(value - step))) / (2.0 * step)
+        np.testing.assert_allclose(
+            float(gradient(value)),
+            finite_difference,
+            rtol=1e-6,
+            err_msg=f"jax.grad of f_prox disagrees with a finite difference at a' = {value}",
+        )
+
+
+def _gas_taking_seed(peak_overdensity):
+    """The clump of the given peak overdensity moving at ``BULK_VELOCITY``,
+    and the same clump after a seed with home cell at the centre took the
+    mass m from the gas of its 27 TSC cells, in proportion to their TSC
+    weights, with the gas's velocity.
+
+    Returns:
+        ``(gas, taken, seed, config, params, registered_variables)``: the
+        primitive states before and after, and the seed in slot 0 with
+        activation ``SMALL_ACTIVATION``.
+    """
+    state_at, config, params, registered_variables = _clump()
+    primitive_state = state_at(peak_overdensity)
+    dtype = primitive_state.dtype
+    sound_speed = np.sqrt(SETTINGS.sound_speed_squared)
+    velocity_indices = registered_variables.velocity_index
+    for component, index in zip(BULK_VELOCITY, (velocity_indices.x, velocity_indices.y, velocity_indices.z)):
+        primitive_state = primitive_state.at[index].set(component * sound_speed)
+
+    position = (
+        jnp.asarray(CENTER_CELL, dtype=dtype) + 0.5 + jnp.asarray(GAS_TAKING_SEED_OFFSET_IN_CELLS, dtype=dtype)
+    ) * CELL_SIZE
+    cell_indices, weights = _tsc_weights(position[None, :], primitive_state.shape[1:], config)
+    cell_indices = tuple(index[0] for index in cell_indices)
+    weights = weights[0]
+    cell_volume = CELL_SIZE**3
+    density = primitive_state[registered_variables.density_index]
+    mass = TAKEN_SHARE * float(jnp.min(density[cell_indices] * cell_volume / weights))
+    taken_density = density.at[cell_indices].add(-mass * weights / cell_volume)
+    taken = (
+        primitive_state.at[registered_variables.density_index]
+        .set(taken_density)
+        .at[registered_variables.pressure_index]
+        .set(taken_density * SETTINGS.sound_speed_squared / SETTINGS.gamma)
+    )
+
+    seed = _empty_sink_particles(config, dtype)
+    seed = seed._replace(
+        mass=seed.mass.at[0].set(mass),
+        position=seed.position.at[0].set(position),
+        velocity=seed.velocity.at[0].set(jnp.asarray(BULK_VELOCITY, dtype=dtype) * sound_speed),
+        activation=seed.activation.at[0].set(SMALL_ACTIVATION),
+        home_cell=seed.home_cell.at[0].set(jnp.asarray(CENTER_CELL, dtype=seed.home_cell.dtype)),
+        home_claim=seed.home_claim.at[0].set(1.0),
+    )
+    return primitive_state, taken, seed, config, params, registered_variables
+
+
+def test_seed_that_took_gas_has_the_checks_and_weight_of_that_gas():
+    """At the scan point whose centre weight is closest to ½, a seed that
+    took gas from its TSC cells, at the gas's velocity, has the check
+    quantities at its home cell centre and the weight of the gas before it
+    took it, read by a massless seed there: the gas it accreted still counts
+    for its own checks."""
+    peak, _, sinks = min(_scan(), key=lambda entry: abs(float(entry[2].activation[0]) - 0.5))
+    gas_weight = float(sinks.activation[0])
+    assert 0.0 < gas_weight < 1.0, (
+        f"the centre weight {gas_weight} at peak overdensity {peak:.1f} is not inside the band"
+    )
+    gas, taken, seed, config, params, registered_variables = _gas_taking_seed(peak)
+    dtype = gas.dtype
+    center = (jnp.asarray(CENTER_CELL, dtype=dtype) + 0.5)[None, :] * CELL_SIZE
+    neighbourhood = _slot_neighbourhood(center, gas.shape[1:], config)
+    empty = _empty_sink_particles(config, dtype)
+    before = _slot_checks(
+        neighbourhood,
+        jnp.zeros(1, dtype=dtype),
+        center,
+        jnp.zeros((1, 3), dtype=dtype),
+        _cell_quantities(gas, empty, config, params, registered_variables),
+        config,
+    )
+    after = _slot_checks(
+        neighbourhood,
+        seed.mass[:1],
+        seed.position[:1],
+        seed.velocity[:1],
+        _cell_quantities(taken, seed, config, params, registered_variables),
+        config,
+    )
+    for name in ("density_ratio", "converging_velocity", "potential_height", "jeans_ratio", "bound_ratio"):
+        np.testing.assert_allclose(
+            np.asarray(getattr(after, name)),
+            np.asarray(getattr(before, name)),
+            rtol=GAS_TAKING_TOLERANCE,
+            atol=GAS_TAKING_TOLERANCE,
+            err_msg=f"the seed's {name} differs from that of the gas before it took it",
+        )
+
+    formed = _form_sink_particles(
+        taken, seed, config, params, registered_variables, LONG_TIME_STEP
+    )
+    active = np.nonzero(np.asarray(formed.activation) > 0.0)[0].tolist()
+    assert active == [0], f"slots {active} are active, not only the gas-taking seed"
+    np.testing.assert_allclose(
+        float(formed.activation[0]),
+        gas_weight,
+        rtol=GAS_TAKING_TOLERANCE,
+        err_msg="the gas-taking seed's weight differs from that of the gas before it took it",
+    )
+
+
+def test_activation_rises_by_at_most_the_activation_rate():
+    """At the clump centre the weight is 1. With the time step τ / 10, the
+    activation after n calls of the formation is n / 10 until it reaches 1,
+    exactly, where it stops."""
+    state_at, config, params, registered_variables = _clump()
+    primitive_state = state_at(JEANS_SCAN[-1])
+    free_fall_time = np.sqrt(
+        3.0 * np.pi / (32.0 * params.gravitational_constant * float(_density_threshold(config, params)))
+    )
+    activation_time = config.sink_particle_config.activation_time * free_fall_time
+    assert activation_time < LONG_TIME_STEP, (
+        f"the activation time {activation_time} is not shorter than the long time step of the "
+        "other tests"
+    )
+
+    seeds = _empty_sink_particles(config, primitive_state.dtype)
+    activations = []
+    for _ in range(ACTIVATION_RATE_CALLS):
+        seeds = _form_sink_particles(
+            primitive_state,
+            seeds,
+            config,
+            params,
+            registered_variables,
+            activation_time / ACTIVATION_RATE_STEPS_PER_TIME,
+        )
+        active = np.nonzero(np.asarray(seeds.activation) > 0.0)[0].tolist()
+        assert active == [0], f"slots {active} are active, not only the seed at the centre"
+        activations.append(float(seeds.activation[0]))
+
+    activations = np.asarray(activations)
+    rising = ACTIVATION_RATE_STEPS_PER_TIME - 1
+    np.testing.assert_allclose(
+        activations[:rising],
+        np.arange(1, rising + 1) / ACTIVATION_RATE_STEPS_PER_TIME,
+        rtol=1e-12,
+        err_msg="the activation does not rise by Δt / τ per call",
+    )
+    assert np.all(np.diff(activations) >= 0.0), f"the activation drops: {activations}"
+    assert activations[-1] == 1.0, (
+        f"after {ACTIVATION_RATE_CALLS} calls the activation is {activations[-1]}, not 1"
     )

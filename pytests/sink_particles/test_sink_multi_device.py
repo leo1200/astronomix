@@ -245,7 +245,7 @@ def _check_no_full_grid_all_gather():
     )
     from astronomix import NATIVE_JAX
     from astronomix._pallas_helpers import pallas_mesh_context
-    from _sink_helpers import CLUMP_CENTER, _one_sink_at, _setup
+    from _sink_helpers import CLUMP_CENTER, LONG_TIME_STEP, _one_sink_at, _setup
 
     mesh, sharding = _mesh_and_sharding()
     state, config, params, registered_variables = _setup(backend=NATIVE_JAX)
@@ -302,6 +302,7 @@ def _check_no_full_grid_all_gather():
                 config,
                 params,
                 registered_variables,
+                LONG_TIME_STEP,
             ).compile(),
         }
         new_sinks = form(
@@ -310,6 +311,7 @@ def _check_no_full_grid_all_gather():
             config,
             params,
             registered_variables,
+            LONG_TIME_STEP,
         )
         programs["accretion"] = accrete.lower(
             primitive_state,

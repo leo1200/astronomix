@@ -11,12 +11,14 @@ threshold. The gas must be bound to the sink and move toward it, except in
 the cell that contains the sink. Each check is a smooth step, and the weight
 of a sink-cell pair is
 
-    g = a K [1 − (1 − b n)(1 − h)],
+    g = S(a) K [1 − (1 − b n)(1 − h)],
 
-with a the activation of the sink, K the radial weight, b the bound check,
-n the radial-velocity check and h the cell weight: the bracket is a smooth
-OR of the motion checks and of the sink lying in the cell. Everything a sink
-takes carries the factor a. The fraction F = 1 − Π (1 − g) of the excess is
+with a the activation of the sink, S(a) = 3a² − 2a³ its smooth step, K the
+radial weight, b the bound check, n the radial-velocity check and h the cell
+weight: the bracket is a smooth OR of the motion checks and of the sink
+lying in the cell. Everything a sink takes carries the factor S(a), which is
+flat at a = 0 and a = 1, so that what a weak seed or a nearly full sink
+takes barely depends on its activation. The fraction F = 1 − Π (1 − g) of the excess is
 taken from the cell, and shared between the sinks with a softmax of
 sharpness β that favours the sink the gas is most bound to. Mass and linear
 momentum are conserved (Appendix B).
@@ -187,7 +189,7 @@ def _pair_weights(
         check_width,
     )
     weight = (
-        sink_particles.activation[:, None]
+        _smooth_step(sink_particles.activation, 1.0)[:, None]
         * neighbourhood.radial_weight
         * (1.0 - (1.0 - bound * moving_inward) * (1.0 - neighbourhood.cell_weight))
     )

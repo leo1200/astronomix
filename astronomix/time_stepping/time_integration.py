@@ -1137,6 +1137,7 @@ def _integrate_core(
                 config,
                 params,
                 registered_variables,
+                dt,
             )
             primitive_state, sink_particles = _accrete_gas(
                 primitive_state,

@@ -11,7 +11,7 @@ the end of the formation, seed j gives seed i the fraction
 
 of its mass and momentum, with K the radial weight of f_prox and δ the
 merging width: only a less active seed gives, so two seeds of activation 1
-never merge, and seeds merge exactly where they hold each other back. Seed j
+never merge, and seeds merge within the reach of f_prox. Seed j
 gives F_j = 1 − Π_i (1 − μ_ij) in all, shared among its receivers in
 proportion to μ_ij, and keeps (1 − F_j) of its mass, momentum, activation
 and claim on its home cell; a seed that gives everything leaves its slot

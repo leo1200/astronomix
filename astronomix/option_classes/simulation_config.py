@@ -1915,6 +1915,10 @@ def finalize_config(config: SimulationConfig, state_shape) -> SimulationConfig:
             raise ValueError(
                 f"merging_width = {sink_particle_config.merging_width} must lie in [0, 1)."
             )
+        if not sink_particle_config.activation_time >= 0.0:
+            raise ValueError(
+                f"activation_time = {sink_particle_config.activation_time} must be ≥ 0."
+            )
 
     return config
 

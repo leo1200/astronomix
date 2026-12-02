@@ -53,6 +53,7 @@ from _sink_helpers import (
     CELL_SIZE,
     CLUMP_CENTER,
     HARD_LIMIT,
+    LONG_TIME_STEP,
     NUM_CELLS,
     POLYTROPIC_CONSTANT,
     POLYTROPIC_EXPONENT,
@@ -359,6 +360,7 @@ def test_control_volume_at_open_boundary():
         config,
         params,
         registered_variables,
+        LONG_TIME_STEP,
     )
 
     assert _num_sinks(sink_particles) == 1, (
@@ -413,6 +415,8 @@ def test_potential_minimum_selection_lists_every_seed_with_weight(widths):
     checks = _slot_checks(
         _slot_neighbourhood(cell_centers, primitive_state.shape[1:], config),
         jnp.zeros(cell_centers.shape[0], dtype=primitive_state.dtype),
+        cell_centers,
+        jnp.zeros_like(cell_centers),
         cells,
         config,
     )
@@ -468,13 +472,12 @@ def test_potential_minimum_factor_falls_from_the_deepest_cell():
 
     center = int(CLUMP_CENTER / CELL_SIZE)
     interior_cells = np.array([(center + offset, center, center) for offset in range(6)])
+    cell_centers = jnp.asarray((interior_cells + 0.5) * CELL_SIZE, dtype=primitive_state.dtype)
     checks = _slot_checks(
-        _slot_neighbourhood(
-            jnp.asarray((interior_cells + 0.5) * CELL_SIZE, dtype=primitive_state.dtype),
-            primitive_state.shape[1:],
-            config,
-        ),
+        _slot_neighbourhood(cell_centers, primitive_state.shape[1:], config),
         jnp.zeros(len(interior_cells), dtype=primitive_state.dtype),
+        cell_centers,
+        jnp.zeros_like(cell_centers),
         cells,
         config,
     )

@@ -4,10 +4,10 @@ Configuration container for sink particles.
 Sink particles grow from seeds, one in every cell, whose activation rises
 from 0 to 1 with smooth versions of the creation checks of Federrath et al.
 (2010), ApJ 713, 269, Section 2.2, and they accrete the gas above the density
-threshold within their accretion radius (Section 2.3), in proportion to their
-activation. A seed merges into a more active seed within its accretion
-radius. The widths of the smooth checks are set here; at their hard
-limit the checks are those of the paper. The density threshold is derived
+threshold within their accretion radius (Section 2.3), in proportion to the
+smooth step 3a² − 2a³ of their activation a. A seed merges into a more active seed within its accretion
+radius. The widths of the smooth checks and the activation time are set
+here; at their hard limit the checks are those of the paper. The density threshold is derived
 from the Jeans length resolution (Eq. 32 of the paper).
 They move with a kick-drift-kick leapfrog, once per hydro step, and all their
 gravity goes through the grid (Gong & Ostriker 2013, ApJS 204, 8). All options
@@ -96,6 +96,14 @@ class SinkParticleConfig(NamedTuple):
     #: Width δ of the merging of a seed into a more active one within its
     #: accretion radius: a seed of activation a merges into one of activation
     #: a' at a fraction per step that rises from 0 at a = a' to 1 at
-    #: a ≤ (1 − δ) a'. 0 merges any less active seed completely. Must lie in
-    #: [0, 1).
+    #: a ≤ (1 − δ) a'. 0 merges any less active seed completely. Over the
+    #: same width, a neighbour stops holding a seed back in f_prox as its
+    #: activation falls below the seed's own weight. Must lie in [0, 1).
     merging_width: float = 0.1
+
+    #: Activation time τ, in units of the free-fall time at the density
+    #: threshold, (3π / (32 G ρ_res))^½: the activation of a seed rises
+    #: towards its creation weight by at most Δt / τ per step, so that the
+    #: rise spans the same physical time at every step size. 0 raises the
+    #: activation to the weight at once. Must be ≥ 0.
+    activation_time: float = 0.05
