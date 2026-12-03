@@ -144,3 +144,25 @@ def test_untiled_kernel_grids_are_refused():
         _tiling_grid((20, 20, 20), (1, 1, 128), "test")
     with pytest.raises(ValueError):
         _tiling_grid((60, 32, 128), (8, 4, 128), "test")
+
+
+def test_float32_clock_with_a_differentiated_time_step_and_an_integer_start():
+    """The clock carries a tangent when the time step is differentiated: the compensated clock must stay
+    differentiable (its stall test is not), and an integer t_start runs a float clock."""
+    def end_time(scale):
+        def step(t, state, snapshot_index, step_index):
+            return scale * jnp.float32(1e-3), state
+
+        t, _, _, _ = integrate(jnp.zeros(()), step, jnp.float32(1e9), backend=FIXED_STEP, t_start=jnp.float32(0.5),
+                               num_steps=10)
+        return t
+
+    value, derivative = jax.jvp(end_time, (jnp.float32(1.0),), (jnp.float32(1.0),))
+    assert abs(float(value) - 0.51) < 1e-6 and abs(float(derivative) - 0.01) < 1e-6
+    assert abs(float(jax.grad(end_time)(jnp.float32(1.0))) - 0.01) < 1e-6
+
+    def step(t, state, snapshot_index, step_index):
+        return jnp.float32(0.25), state
+
+    t, _, _, iterations = integrate(jnp.zeros(()), step, 2.0, backend=ADAPTIVE_WHILE, t_start=0)
+    assert float(t) == 2.0 and int(iterations) == 8

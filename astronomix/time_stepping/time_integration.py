@@ -698,7 +698,8 @@ def _warn_if_clock_stalled(final_time, end_time):
     Host callback: warn when an adaptive run stopped before its end time.
 
     The adaptive loop stops early only when a step can no longer advance the
-    clock, so a final time below ``end_time`` means exactly that. Both
+    clock (a collapsed time step, ``_time_loop.integrate``), so a final time
+    below ``end_time`` means exactly that. Both
     arguments may carry a batch dimension (``time_integration`` under
     ``jax.vmap``).
 
