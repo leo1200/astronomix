@@ -94,6 +94,7 @@ from astronomix.option_classes.simulation_config import (
     ISOTHERMAL,
     POLYTROPIC,
     RIEMANN_BY_EOS,
+    RIEMANN_FLUX,
     STATE_TYPE,
     STATE_TYPE_ALTERED,
 )
@@ -1769,10 +1770,13 @@ def transverse_compression(
 def reads_velocity_fall(config: SimulationConfig) -> bool:
     """
     Whether the configured scheme reads the velocity falls of a stage: the
-    ramped correction weight or the smooth limiters. (The derivative of
-    ``ad_smooth_sibling`` forms the falls of the sibling itself.)
+    scheme with a Riemann flux with the ramped correction weight or the smooth
+    limiters. (The derivative of ``ad_smooth_sibling`` forms the falls of the
+    sibling itself.) The flux-splitting scheme reads none, whatever its
+    (unread) ``correction_ramp`` field holds.
     """
-    return config.solver_config.correction_ramp or config.solver_config.smooth_limiters
+    solver = config.solver_config
+    return solver.scheme == RIEMANN_FLUX and bool(solver.correction_ramp or solver.smooth_limiters)
 
 
 def _velocity_fall_along(V: Primitives, B_x: FIELD_TYPE, a2, axis: int, setup: SchemeSetup) -> FIELD_TYPE:

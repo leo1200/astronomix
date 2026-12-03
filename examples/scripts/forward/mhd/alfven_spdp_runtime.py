@@ -237,7 +237,10 @@ def measure_point(scheme: str, resolution: int, full_run: bool) -> dict:
         the fastest and the slowest timed execution, the time per step, the
         cell updates per second, the compiled memory and, for a full run, the
         L1 error. The Pallas calls and the memory are ``None`` for a run that
-        cannot be compiled ahead of time (R5-FD in float64 on a GPU).
+        cannot be compiled ahead of time (a run the library compiles with an
+        XLA option, ``time_integration._compiler_options``: R5-FD in float64
+        on a GPU where its flux runs in the array form; with the kernels the
+        float64 run is compiled ahead of time like the others).
     """
     base_config = SimulationConfig(
         mhd=True,
@@ -271,8 +274,9 @@ def measure_point(scheme: str, resolution: int, full_run: bool) -> dict:
         return time_integration(primitive_state, plain_config, simulation_params, registered_variables)
 
     # The program is compiled ahead of time, which gives its kernel calls and its memory. The exception is a run the
-    # library compiles with an XLA option (R5-FD in float64 on a GPU): JAX accepts such an option on the outermost
-    # jit only, so that run goes through the library call itself and is compiled by its first execution.
+    # library compiles with an XLA option (R5-FD in float64 on a GPU where its flux runs in the array form, see
+    # time_integration._compiler_options; with the kernels there is none): JAX accepts such an option on the
+    # outermost jit only, so that run goes through the library call itself and is compiled by its first execution.
     ahead_of_time = _compiler_options(plain_config, host_state, params) is None
     compile_start = time.perf_counter()
     if ahead_of_time:

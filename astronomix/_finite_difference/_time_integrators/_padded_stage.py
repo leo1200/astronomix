@@ -32,11 +32,16 @@ consumers read: the shard widened along every split axis by
                                  cells out
     increments                0
 
-so the halo of the MHD form is ``MHD_HALO`` = 7 cells (4 for the fluid chain,
-3 for the face-to-centre interpolation), of the hydrodynamic form
-``HYDRO_HALO_RAMP`` = 5 with the ramped correction weight (the standard; the
-velocity falls read 4 cells out, one more for their roll), ``HYDRO_HALO`` = 4
-with the smoothness switch. A kernel
+so the halo of the MHD form is ``MHD_HALO_RAMP`` = 8 cells with the ramped
+correction weight (the standard: the update of a shard's first cell reads the
+guarded flux of its first face, the guard reads F_H one face further out, F_H
+at that face the velocity falls of the cells four out, a fall the fast speeds
+of its neighbours, so five cells out, and the fast speed there the field
+rebuilt from the faces three further out: 5 + 3) and ``MHD_HALO`` = 7 with the
+smoothness switch (4 for the fluid chain, 3 for the face-to-centre
+interpolation); of the hydrodynamic form ``HYDRO_HALO_RAMP`` = 5 with the
+ramped correction weight (the velocity falls read 4 cells out, one more for
+their roll), ``HYDRO_HALO`` = 4 with the smoothness switch. A kernel
 writes its whole region even where its own
 stencil reaches past the padding (its modular indexing then reads the other
 side of the padded array); those cells are never read.
@@ -98,6 +103,7 @@ from astronomix._pallas_helpers import (
 
 #: The halo of the stage state per side of a split axis (module docstring).
 MHD_HALO = 7
+MHD_HALO_RAMP = 8
 HYDRO_HALO = 4
 HYDRO_HALO_RAMP = 5
 
@@ -112,7 +118,7 @@ EMF_MARGIN = 3
 def _stage_halo(config: SimulationConfig) -> int:
     """The halo of the stage state of the form of ``config``."""
     if config.mhd:
-        return MHD_HALO
+        return MHD_HALO_RAMP if reads_velocity_fall(config) else MHD_HALO
     return HYDRO_HALO_RAMP if reads_velocity_fall(config) else HYDRO_HALO
 
 
