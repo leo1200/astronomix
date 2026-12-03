@@ -61,6 +61,22 @@ def _tree_add(x, y):
     return jax.tree_util.tree_map(lambda x_, y_: x_ + y_, x, y)
 
 
+def _weights_exact_in(u):
+    """
+    Whether the stage weights, adjusted to sum to one in float64
+    (``_weights_summing_to_one``), also sum to one in the precision of the
+    state ``u``: only for a float64 state. In float32 the pair (1/3, 2/3) of
+    SSPRK(3,3) rounds to a sum of 1 + 2^-25 (both round up), and a state formed
+    as ``k0 u_0 + kcurr u_curr`` then grows by 3e-8 per step in every conserved
+    quantity (0.5 % of the mass over 1.5e5 steps). For such states the drivers
+    form every stage as ``u_0 + kcurr (u_curr - u_0) + du`` instead: the implied
+    weight of ``u_0`` is exactly one minus the others in any precision, a uniform
+    state stays exactly uniform, and float64 results stay bit for bit those of
+    the weighted form.
+    """
+    return all(leaf.dtype == jnp.float64 for leaf in jax.tree_util.tree_leaves(u))
+
+
 # ---------------------------------------------------------------------------
 # SSPRK4 — Spiteri & Ruuth (2002) 5-stage, 4th-order, strong-stability-
 # preserving Runge-Kutta.  Three registers: the initial state ``u0``, the
@@ -193,6 +209,12 @@ def ssprk4(u0, dt, *, rhs, pre_stage=_identity, post_stage=_identity, finalize=_
     kcurr_s = jnp.asarray(_SSPRK4_KCURR)
     final_s = jnp.asarray(_SSPRK4_FINAL)
     final_raw_s = jnp.asarray(_SSPRK4_FINAL_RAW)
+    # float64: the weighted form below; any other precision: the difference
+    # form, in which the weights cannot leave a scale factor on the state
+    # (``_weights_exact_in``). Stages 0..3 have k0 = 1 - kcurr and the final
+    # weights of u_0 .. u_4 sum to one, so the two forms agree in exact
+    # arithmetic.
+    weighted = _weights_exact_in(u0)
 
     def stage(stage_idx, carry):
         u_curr, u_final = carry
@@ -205,30 +227,51 @@ def ssprk4(u0, dt, *, rhs, pre_stage=_identity, post_stage=_identity, finalize=_
 
         du = rhs(u_curr, krhs_s[stage_idx] * dt)
 
-        # u_curr <- k0 * u0 + kcurr * u_curr + du
-        u_formed = jax.tree_util.tree_map(
-            lambda q0_, c_, r_: k0 * q0_ + kcurr * c_ + r_, u0, u_curr, du
-        )
+        # u_curr <- k0 * u0 + kcurr * u_curr + du   (difference form: u0 + kcurr * (u_curr - u0) + du)
+        if weighted:
+            u_formed = jax.tree_util.tree_map(
+                lambda q0_, c_, r_: k0 * q0_ + kcurr * c_ + r_, u0, u_curr, du
+            )
+        else:
+            u_formed = jax.tree_util.tree_map(
+                lambda q0_, c_, r_: q0_ + kcurr * (c_ - q0_) + r_, u0, u_curr, du
+            )
         if post_stage is _identity:
             u_curr = u_formed
-            # u_final <- u_final + ff * u_curr
-            u_final = jax.tree_util.tree_map(
-                lambda f_, c_: f_ + ff * c_, u_final, u_curr
-            )
+            # u_final <- u_final + ff * u_curr   (difference form: + ff * (u_curr - u0))
+            if weighted:
+                u_final = jax.tree_util.tree_map(
+                    lambda f_, c_: f_ + ff * c_, u_final, u_curr
+                )
+            else:
+                u_final = jax.tree_util.tree_map(
+                    lambda f_, c_, q0_: f_ + ff * (c_ - q0_), u_final, u_curr, u0
+                )
         else:
             u_curr = post_stage(u_formed)
             # u_final <- u_final + ff * u_curr (the raw share on u as formed)
             ff_raw = final_raw_s[stage_idx]
-            u_final = jax.tree_util.tree_map(
-                lambda f_, c_, r_: f_ + (ff - ff_raw) * c_ + ff_raw * r_,
-                u_final,
-                u_curr,
-                u_formed,
-            )
+            if weighted:
+                u_final = jax.tree_util.tree_map(
+                    lambda f_, c_, r_: f_ + (ff - ff_raw) * c_ + ff_raw * r_,
+                    u_final,
+                    u_curr,
+                    u_formed,
+                )
+            else:
+                u_final = jax.tree_util.tree_map(
+                    lambda f_, c_, r_, q0_: f_ + (ff - ff_raw) * (c_ - q0_) + ff_raw * (r_ - q0_),
+                    u_final,
+                    u_curr,
+                    u_formed,
+                    u0,
+                )
 
         return (u_curr, u_final)
 
-    u_final_init = jax.tree_util.tree_map(lambda x: final_s[0] * x, u0)
+    # weighted form: final_s[0] * u0 plus the weighted stages; difference form:
+    # u0 plus the weighted differences of the stages from u0.
+    u_final_init = jax.tree_util.tree_map(lambda x: final_s[0] * x, u0) if weighted else u0
 
     # Stages 0..3 in a loop; the 5th stage uses a different final combination
     # (it adds its raw increment to ``u_final`` without the k0/kcurr update),
@@ -298,15 +341,26 @@ def _two_register_ssprk(u0, dt, stages, *, rhs, pre_stage, post_stage, finalize)
     kcurr_s = jnp.asarray([stage[1] for stage in stages])
     krhs_s = jnp.asarray([stage[2] for stage in stages])
     last = len(stages) - 1
+    # float64: the weighted form; any other precision: the difference form
+    # (``_weights_exact_in``; every stage of a two-register scheme has
+    # k0 = 1 - kcurr, checked here).
+    weighted = _weights_exact_in(u0)
+    for k0_value, kcurr_value, _ in stages:
+        if abs(k0_value + kcurr_value - 1.0) > 0.0:
+            raise ValueError(f"stage weights {k0_value}, {kcurr_value} do not sum to one")
 
     def formed(stage_idx, u_curr):
         u_curr = pre_stage(u_curr)
         du = rhs(u_curr, krhs_s[stage_idx] * dt)
         k0 = k0_s[stage_idx]
         kcurr = kcurr_s[stage_idx]
-        # k0 * u0 + kcurr * u_curr + du
+        # k0 * u0 + kcurr * u_curr + du   (difference form: u0 + kcurr * (u_curr - u0) + du)
+        if weighted:
+            return jax.tree_util.tree_map(
+                lambda q0_, c_, r_: k0 * q0_ + kcurr * c_ + r_, u0, u_curr, du
+            )
         return jax.tree_util.tree_map(
-            lambda q0_, c_, r_: k0 * q0_ + kcurr * c_ + r_, u0, u_curr, du
+            lambda q0_, c_, r_: q0_ + kcurr * (c_ - q0_) + r_, u0, u_curr, du
         )
 
     def stage(stage_idx, u_curr):

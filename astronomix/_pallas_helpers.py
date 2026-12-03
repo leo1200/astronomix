@@ -279,6 +279,32 @@ def _shard_context(shard):
         _pallas_shard_ctx.reset(token)
 
 
+def _tiling_grid(extents, block, what: str) -> tuple:
+    """
+    The kernel grid ``extent // block`` per axis, refusing extents the block
+    does not tile. A kernel writes ``grid * block`` cells per axis; with an
+    untiled extent the remaining cells (or, for a grid extent of zero, all of
+    them) would never be written and the output would hold whatever its buffer
+    held. The kernel predicates test the whole grid; on the shard of a device
+    mesh this is the last line of defence.
+
+    Args:
+        extents: The extents the kernel writes, per axis.
+        block: The block shape, per axis.
+        what: The kernel, for the message.
+
+    Returns:
+        The grid, per axis.
+    """
+    extents, block = tuple(int(n) for n in extents), tuple(int(b) for b in block)
+    if any(b <= 0 or n % b != 0 or n // b == 0 for n, b in zip(extents, block)):
+        raise ValueError(
+            f"{what}: the block {block} does not tile the written extents {extents} "
+            "(on a device mesh: a shard the kernel blocks cannot cover; choose another mesh or the array form)"
+        )
+    return tuple(n // b for n, b in zip(extents, block))
+
+
 def _shard_cells(spatial_shape):
     """
     ``(first cells, extents)`` per axis of the cells a kernel build writes from an input of ``spatial_shape``:

@@ -19,7 +19,7 @@ consumers read: the shard widened along every split axis by
     transverse compression    6  the array form on the rebuilt state (one
                                  roll: valid 5 cells out, read 3)
     velocity falls            6  the array form on the rebuilt state (one
-                                 roll: valid 5 cells out, read 4); with the
+                                 roll: valid 4 cells out on the low side, 5 on the high side; read 4); with the
                                  ramped correction weight (the standard;
                                  not with the smoothness switch)
     flux F_H along axis a     2  along a only: the guard reads the faces

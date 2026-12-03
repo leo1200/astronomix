@@ -102,6 +102,7 @@ from astronomix.variable_registry.registered_variables import RegisteredVariable
 # astronomix functions
 from astronomix._pallas_helpers import (
     _as_3tuple_block_shape,
+    _tiling_grid,
     _backend_is_pallas,
     _mesh_split_axes,
     _pallas_call_sharded,
@@ -1555,7 +1556,7 @@ def _tiles(conserved_state, config: SimulationConfig, registered_variables, axis
     block = _as_3tuple_block_shape(
         config.backend_config.pallas_block_shape, 3, spatial_shape=spatial_shape
     )
-    grid = tuple(n // b for n, b in zip(spatial_shape, block))
+    grid = _tiling_grid(spatial_shape, block, "Riemann-flux kernel")
     if not config.mhd:
         rows = tuple(_hydro_indices_for_axis(config, registered_variables, axis))
         if config.equation_of_state != IDEAL_GAS:

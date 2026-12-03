@@ -35,6 +35,7 @@ from astronomix.option_classes.simulation_config import SimulationConfig
 # astronomix functions
 from astronomix._pallas_helpers import (
     _as_3tuple_block_shape,
+    _tiling_grid,
     _pallas_call_sharded,
     _pallas_compiler_params,
     _shard_cells,
@@ -495,7 +496,7 @@ def _hydro_flux_div_axis_pallas_local(
         spatial_shape=written_extents,
     )
     written_x, written_y, written_z = written_extents + (1,) * (3 - ndim)
-    grid = (written_x // bx, written_y // by, written_z // bz)
+    grid = _tiling_grid((written_x, written_y, written_z), (bx, by, bz), "flux-divergence kernel")
 
     accumulate = rhs_accumulator is not None
     corrected = magnetic_state is not None

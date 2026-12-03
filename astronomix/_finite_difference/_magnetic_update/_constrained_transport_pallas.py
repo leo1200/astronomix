@@ -70,6 +70,7 @@ from astronomix._finite_difference._interface_fluxes._riemann_flux_pallas import
 from astronomix._finite_difference._magnetic_update._rebuild_energy import rebuilt_total_energy
 from astronomix._pallas_helpers import (
     _as_3tuple_block_shape,
+    _tiling_grid,
     _backend_is_pallas,
     _pallas_call_sharded,
     _pallas_compiler_params,
@@ -140,7 +141,7 @@ def _ct_block_and_grid(spatial_shape, config: SimulationConfig):
         3,
         spatial_shape=written_extents,
     )
-    grid = tuple(extent // block for extent, block in zip(written_extents, block_shape))
+    grid = _tiling_grid(written_extents, block_shape, "constrained-transport kernel")
     return (nx, ny, nz), block_shape, grid
 
 
