@@ -73,7 +73,10 @@ FD_PAPER = FDSolverConfig(
 #: The finite-difference scheme with a Riemann flux for a barotropic gas:
 #: HLLEM_T flux, SSPRK(3,3); in MHD (``mhd=True``, 3D) with flux-form
 #: constrained transport, in hydrodynamics (``mhd=False``, 1D to 3D) with the
-#: zero-field form of HLLEM_T (the anti-diffusion of the shear waves). Use with
+#: zero-field form of HLLEM_T (the anti-diffusion of the shear waves). The
+#: cell-flux correction takes the ramped correction weight (the field default
+#: ``correction_ramp=True``); ``_replace(correction_ramp=False)`` gives the
+#: smoothness switch per component instead. Use with
 #: ``equation_of_state=ISOTHERMAL`` or ``POLYTROPIC`` and a CFL number of 1.0.
 FD_RIEMANN_ISOTHERMAL = FDSolverConfig(scheme=RIEMANN_FLUX, time_integrator=SSPRK33)
 
@@ -81,6 +84,8 @@ FD_RIEMANN_ISOTHERMAL = FDSolverConfig(scheme=RIEMANN_FLUX, time_integrator=SSPR
 #: SSPRK(5,4): in MHD (``mhd=True``, 3D) the HLLD_BOUNDED flux and flux-form
 #: constrained transport with the energy held in the field rebuild, in
 #: hydrodynamics (``mhd=False``, 1D to 3D) the HLLC flux with the same bounded
-#: outer speeds. Use with ``equation_of_state=IDEAL_GAS`` and a CFL number of
-#: 1.0.
+#: outer speeds. The cell-flux correction takes the ramped correction weight
+#: (the field default ``correction_ramp=True``); ``_replace(correction_ramp=
+#: False)`` gives the smoothness switch per component instead. Use with
+#: ``equation_of_state=IDEAL_GAS`` and a CFL number of 1.0.
 FD_RIEMANN_IDEAL_GAS = FDSolverConfig(scheme=RIEMANN_FLUX, time_integrator=SSPRK54)

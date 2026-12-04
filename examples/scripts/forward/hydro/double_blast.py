@@ -1,18 +1,23 @@
 """Double blast-wave problem (Woodward & Colella 1984) — paper figure.
 
 Generates ``figures/double_blast.pdf`` (and a ``.png`` copy): the gas density
-at t = 0.038 for four solver configurations,
+at t = 0.038 for the two schemes of the paper in their standard configurations,
 
-    - FV (VL2, HLLE)       at   400 cells
-    - FV (VL2, HLLC)       at   400 cells
-    - FD (WENO-Z)          at   400 cells
-    - FV (VL2, HLLC)       at 10000 cells   (reference)
+    - VL2-FV   at   400 cells
+    - R5-FD    at   400 cells
+    - VL2-FV   at 10000 cells   (reference)
 
-The finite-volume runs use AthenaPK's VL2 scheme (van Leer predictor-corrector,
-PLM with van Leer slopes); the finite-difference runs use WENO-Z weights (the
-test needs no positivity-preserving WENO). The 10000-cell run serves as a
-converged reference; the three 400-cell runs show how the different schemes
-resolve the colliding-blast structure at coarse resolution.
+VL2-FV is the finite-volume scheme of AthenaPK (preset ``ATHENAPK_VL2`` with the
+HLLC Riemann solver: van Leer predictor-corrector, PLM with van Leer slopes,
+first-order flux correction) at AthenaPK's one-dimensional C_cfl = 0.5; R5-FD
+is the fifth-order finite-difference scheme with a Riemann solver (preset
+``FD_RIEMANN_IDEAL_GAS``: HLLC flux with bounded outer speeds, SSPRK(5,4)) at
+C_cfl = 1.0, without floors. The 10000-cell run serves as a converged
+reference; the two 400-cell runs show how the schemes resolve the
+colliding-blast structure at coarse resolution. The script prints, for both,
+the L1 density error against the reference (the mean absolute difference, on
+the whole domain and on the plotted interval), the peak density, the number of
+steps and the wall time; all runs are in double precision.
 
 Run with the repo on PYTHONPATH (GPU picked via autocvd):
 
@@ -24,6 +29,9 @@ from autocvd import autocvd
 autocvd(num_gpus=1)
 # ruff: noqa: E402
 # =======================
+
+# general
+import time
 
 # jax
 import jax
@@ -42,9 +50,11 @@ from astronomix import (
     REFLECTIVE_BOUNDARY,
     FINITE_DIFFERENCE,
     FINITE_VOLUME,
-    HLL,
     HLLC,
-    VL2,
+)
+from astronomix.option_classes.presets import (
+    ATHENAPK_VL2,
+    FD_RIEMANN_IDEAL_GAS,
 )
 from astronomix.plotting_helpers.paper_style import TEXT_WIDTH, TWO_COLUMN, SINGLE_PANEL_WIDTH, layout_path
 
@@ -53,8 +63,7 @@ from astronomix import (
     SimulationConfig,
     SimulationParams,
     BoundarySettings1D,
-    FDSolverConfig,
-    FVSolverConfig,
+    SnapshotSettings,
 )
 
 # astronomix functions
@@ -76,9 +85,10 @@ from _common import (
     DATA_DIR,
     EXACT_COLOR,
     FIG_DIR,
-    FD_COLOR,
-    FV_HLLC_COLOR,
-    FV_HLL_COLOR,
+    R5FD_COLOR,
+    R5FD_LABEL,
+    VL2FV_COLOR,
+    VL2FV_LABEL,
     rerun_requested,
 )
 
@@ -86,43 +96,34 @@ BOX_SIZE = 1.0
 T_END = 0.038
 GAMMA = 1.4
 
-# The finite-volume runs use AthenaPK's one-dimensional CFL number, the
-# finite-difference runs the C_cfl = 0.4 this test always used.
+# VL2-FV runs at AthenaPK's one-dimensional CFL number, R5-FD at its standard
+# C_cfl = 1.0.
 FINITE_VOLUME_CFL = 0.5
-FINITE_DIFFERENCE_CFL = 0.4
+FINITE_DIFFERENCE_CFL = 1.0
 
 CACHE = DATA_DIR / "double_blast.npz"
 
 # One entry per curve in the figure, as
-# (key, label, solver_mode, riemann_solver, num_cells, color, style).
-# (The Riemann solver entry of the finite-difference run is not read.)
+# (key, label, solver_mode, num_cells, color, style).
 RUNS = [
-    ("fv_vl2_hlle_400", "FV (VL2, HLLE), 400", FINITE_VOLUME, HLL, 400, FV_HLL_COLOR, "marker"),
-    ("fv_vl2_hllc_400", "FV (VL2, HLLC), 400", FINITE_VOLUME, HLLC, 400, FV_HLLC_COLOR, "marker"),
-    ("fd_400", "FD (WENO-Z), 400", FINITE_DIFFERENCE, HLLC, 400, FD_COLOR, "marker"),
-    (
-        "fv_vl2_hllc_10000",
-        "FV (VL2, HLLC), 10000 (reference)",
-        FINITE_VOLUME,
-        HLLC,
-        10000,
-        EXACT_COLOR,
-        "line",
-    ),
+    ("vl2fv_400", f"{VL2FV_LABEL}, 400", FINITE_VOLUME, 400, VL2FV_COLOR, "marker"),
+    ("r5fd_400", f"{R5FD_LABEL}, 400", FINITE_DIFFERENCE, 400, R5FD_COLOR, "marker"),
+    ("vl2fv_10000", f"{VL2FV_LABEL}, 10000 (reference)", FINITE_VOLUME, 10000, EXACT_COLOR, "line"),
 ]
 
 
-def simulate(solver_mode, riemann_solver, num_cells):
+def simulate(solver_mode, num_cells):
     """Run one double-blast simulation and return its final density profile.
 
     Args:
-        solver_mode: The solver family, FINITE_VOLUME or FINITE_DIFFERENCE.
-        riemann_solver: The Riemann solver to use (e.g. HLL, HLLC).
+        solver_mode: The scheme: FINITE_VOLUME (VL2-FV) or FINITE_DIFFERENCE
+            (R5-FD).
         num_cells: The number of grid cells along the 1D domain.
 
     Returns:
-        A tuple ``(positions, density)`` of numpy arrays: the cell-centre
-        positions and the final gas density at ``T_END``.
+        A tuple ``(positions, density, steps, wall_time)``: the cell-centre
+        positions and the final gas density at ``T_END`` as numpy arrays, the
+        number of time steps and the wall time in seconds (with compilation).
     """
     is_finite_difference = solver_mode == FINITE_DIFFERENCE
     common_settings = dict(
@@ -136,16 +137,19 @@ def simulate(solver_mode, riemann_solver, num_cells):
         num_cells=num_cells,
         dimensionality=1,
         mhd=False,
+        # Return the step count with the final state.
+        return_snapshots=True,
+        snapshot_settings=SnapshotSettings(return_final_state=True),
     )
     if is_finite_difference:
         config = SimulationConfig(
-            solver_config=FDSolverConfig(weno_z=True),
+            solver_config=FD_RIEMANN_IDEAL_GAS,
             **common_settings,
         )
         cfl = FINITE_DIFFERENCE_CFL
     else:
         config = SimulationConfig(
-            solver_config=FVSolverConfig(time_integrator=VL2, riemann_solver=riemann_solver),
+            solver_config=ATHENAPK_VL2._replace(riemann_solver=HLLC),
             **common_settings,
         )
         cfl = FINITE_VOLUME_CFL
@@ -173,30 +177,38 @@ def simulate(solver_mode, riemann_solver, num_cells):
     config = finalize_config(config, initial_state.shape)
     params = SimulationParams(t_end=T_END, gamma=GAMMA, C_cfl=cfl)
 
-    final_state = time_integration(initial_state, config, params, registered_variables)
+    start = time.time()
+    result = time_integration(initial_state, config, params, registered_variables)
+    final_state = result.final_state
+    wall_time = time.time() - start
+    steps = int(result.num_iterations)
     final_density = final_state[registered_variables.density_index]
     final_pressure = final_state[registered_variables.pressure_index]
     print(
-        f"  min density {float(jnp.min(final_density)):.3e}, "
+        f"  C_cfl {cfl}, {steps} steps, wall time with compilation {wall_time:.1f} s, "
+        f"{final_state.dtype}; min density {float(jnp.min(final_density)):.3e}, "
         f"min pressure {float(jnp.min(final_pressure)):.3e}, "
         f"finite: {bool(jnp.all(jnp.isfinite(final_state)))}"
     )
-    return np.asarray(positions), np.asarray(final_density)
+    return np.asarray(positions), np.asarray(final_density), steps, wall_time
 
 
 def run_and_cache():
     """Run every configuration in ``RUNS``, cache the profiles and return them.
 
     Returns:
-        A dict of numpy arrays keyed ``<key>_r`` / ``<key>_rho`` per run, as
-        stored in the ``.npz`` cache.
+        A dict of numpy arrays keyed ``<key>_r`` / ``<key>_rho`` /
+        ``<key>_steps`` / ``<key>_wall_time`` per run, as stored in the
+        ``.npz`` cache.
     """
     cached_profiles = {}
-    for key, label, solver_mode, riemann_solver, num_cells, _, _ in RUNS:
+    for key, label, solver_mode, num_cells, _, _ in RUNS:
         print(f"running {label} ...")
-        positions, density = simulate(solver_mode, riemann_solver, num_cells)
+        positions, density, steps, wall_time = simulate(solver_mode, num_cells)
         cached_profiles[f"{key}_r"] = positions
         cached_profiles[f"{key}_rho"] = density
+        cached_profiles[f"{key}_steps"] = steps
+        cached_profiles[f"{key}_wall_time"] = wall_time
     np.savez(CACHE, **cached_profiles)
     print(f"cached -> {CACHE}")
     return cached_profiles
@@ -204,9 +216,10 @@ def run_and_cache():
 
 def print_reference_errors(data):
     """
-    Print, for every coarse run, its mean absolute density difference from the
-    reference run on the plotted interval 0.4 <= x <= 1 and its peak density
-    there against the reference peak.
+    Print, for every coarse run, its L1 density error against the reference
+    run (the mean absolute difference from the reference interpolated to the
+    coarse cell centres) on the whole domain and on the plotted interval
+    0.4 <= x <= 1, and its peak density there against the reference peak.
 
     Args:
         data: The dict of cached profiles (see :func:`run_and_cache`).
@@ -216,17 +229,19 @@ def print_reference_errors(data):
     reference_density = data[f"{reference_key}_rho"]
     in_window = reference_positions >= 0.4
     print(f"reference peak density {reference_density[in_window].max():.3f}")
-    for key, label, _, _, _, _, style in RUNS:
+    for key, label, _, _, _, style in RUNS:
         if style != "marker":
             continue
         positions = data[f"{key}_r"]
         density = data[f"{key}_rho"]
         in_window = positions >= 0.4
         reference_at_positions = np.interp(positions, reference_positions, reference_density)
-        mean_difference = np.mean(np.abs(density - reference_at_positions)[in_window])
+        difference = np.abs(density - reference_at_positions)
         print(
-            f"{label}: mean |rho - rho_ref| = {mean_difference:.4f}, "
-            f"peak density {density[in_window].max():.3f}"
+            f"{label}: mean |rho - rho_ref| = {np.mean(difference):.4f} on the whole domain, "
+            f"{np.mean(difference[in_window]):.4f} on x >= 0.4; "
+            f"peak density {density[in_window].max():.3f}; "
+            f"{int(data[f'{key}_steps'])} steps, wall time {float(data[f'{key}_wall_time']):.1f} s"
         )
 
 
@@ -239,7 +254,7 @@ def plot(data):
     use_paper_style()
     fig, ax = plt.subplots(1, 1, figsize=(SINGLE_PANEL_WIDTH if TWO_COLUMN else 0.75 * TEXT_WIDTH, 3.2), layout="constrained")
 
-    for key, label, _, _, _, color, style in RUNS:
+    for key, label, _, _, color, style in RUNS:
         positions = data[f"{key}_r"]
         density = data[f"{key}_rho"]
         # The coarse 400-cell runs are drawn as scatter markers so individual

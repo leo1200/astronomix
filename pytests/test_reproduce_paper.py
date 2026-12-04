@@ -38,10 +38,17 @@ docstring):
   ``scaling/make_weak_tables.py``).
 * ``scaling/strong_scaling_speedup.py`` on GH200 nodes
   (``pytests/runners/strong_scaling.sh``).
-* ``scaling/pallas_speedup.py --measure`` — single-GPU sweeps of both schemes
-  and backends to the memory limit (hours per sweep).
-* ``forward/mhd/mhd_jet.py --res 1024`` — 1024^3 on 16 GPUs
-  (``pytests/runners/mhd_jet.sh``).
+* ``scaling/pallas_speedup.py --measure`` — single-GPU sweeps of R5-FD and
+  VL2-FV on both backends (N = 64 to 256, about an hour on one GH200); the
+  figure ``pallas_speedup.svg`` is then drawn from the caches without
+  ``--measure``.
+* ``forward/mhd/alfven_spdp_runtime.py --sp`` / ``--dp`` / ``--athenapk`` — the
+  single-GPU measurements behind the performance figure (about an hour on
+  one GH200; AthenaPK needs its own build). Their results are tracked under
+  ``pytests/mhd/data/astronomix/gh200/``, and the automated set below draws
+  the figure from them.
+* ``forward/mhd/mhd_jet.py --res 512`` — the jet figure of the paper, 512^3
+  with R5-FD on one GH200 (43 min, 42 GiB).
 * the paper's turbulence runs at 256^3 and 512^3 (``pytests/runners/turb_paper.sh``;
   the 512^3 runs take 10-20 h and resume across jobs). The automated set below
   runs the same setups at 128^3 and 256^3.
@@ -87,8 +94,13 @@ class PaperFigure(NamedTuple):
 
 
 # The turbulence figures need the ISM and ICM regimes at both resolutions before
-# the figure assemblers (make_fig14 / make_fig15) run; every other figure is a
+# the figure assemblers (make_fig14 / make_fig15) run; most other figures are a
 # single generator call (some with a ``--double`` / ``--rerun`` flag).
+# NOTE: these steps and figures are those of the previous turbulence section
+# (WENO-Z finite differences against VL2-FV). The paper's turbulence figures
+# for R5-FD and VL2-FV (slices, dissipation and spectra per regime) are drawn
+# from the production runs (up to 2048^3 cells) by scripts that are not in the
+# repository yet, so they are not part of the automated set.
 _TURB = "forward/mhd/turbulence"
 _TURB_STEPS = [
     Step(f"{_TURB}/paper_turbulence.py",
@@ -106,15 +118,28 @@ _TURB_STEPS = [
     Step(f"{_TURB}/make_fig15.py"),
 ]
 
+# The growth of grid-scale perturbations on a uniform field oblique to the grid:
+# HOW-MHD, R5-FD and VL2-FV for the field directions (1, 1) and (2, 1) in double
+# precision (256 x 256 x 8 cells, five Alfven crossing times), then the figure.
+_OBLIQUE = "validation/ct_upwind_dissipation/oblique_field_stability.py"
+_OBLIQUE_STEPS = [
+    Step(_OBLIQUE, ("--scheme", scheme, "--direction", direction, "--N", "256", "--chunks", "100"))
+    for scheme in ("how-mhd", "r5-fd", "vl2-fv")
+    for direction in ("1,1", "2,1")
+] + [Step(_OBLIQUE, ("--plot",))]
+
 
 PAPER_FIGURES = [
     # --- differentiability ------------------------------------------------
+    # NOTE: the differentiability figures below are those of the paper's current
+    # Secs. 5 and 6, generated with the WENO-Z finite-difference scheme.
     PaperFigure(
         "eigen_initialization",
-        [Step("differentiability/eigen_initialization.py")],
-        ["figures/eigenvalue_spectrum.png",       # paper: eigenvalue_spectrum_final
-         "figures/eigenmode_final_states.png",
-         "figures/eigenmode_transient_test.png"],
+        # the scheme with a Riemann flux, linearized in double precision
+        [Step("differentiability/eigen_initialization.py", ("--scheme", "riemann", "--double"))],
+        ["figures/eigenvalue_spectrum_riemann_fp64.png",  # paper: eigenvalue_spectrum_final
+         "figures/eigenmode_final_states_riemann_fp64.png",
+         "figures/eigenmode_transient_test_riemann_fp64.png"],
     ),
     PaperFigure(
         "sensitivity",
@@ -170,8 +195,7 @@ PAPER_FIGURES = [
     PaperFigure(
         "mhd_blast",
         [Step("forward/mhd/mhd_blast.py", ("--rerun", "--res", "128", "256"))],
-        ["figures/mhd_blast_test1_256cells.png",
-         "figures/mhd_blast_oscillations_comparison.png"],
+        ["figures/mhd_blast_test1_256cells.png"],
     ),
     PaperFigure(
         "orszag_tang",
@@ -181,8 +205,28 @@ PAPER_FIGURES = [
     PaperFigure(
         "alfven_convergence",
         [Step("forward/mhd/alfven_convergence.py", ("--node", "gh200"))],
-        ["../../../../pytests/mhd/figures/gh200/alfven_wave3D_dp_convergence.svg",
-         "../../../../pytests/mhd/figures/gh200/alfven_wave3D_dp_runtime.svg"],
+        ["../../../../pytests/mhd/figures/gh200/alfven_wave3D_dp_convergence.svg"],
+    ),
+    # Drawn from the tracked single-GPU measurements (see the module docstring).
+    PaperFigure(
+        "alfven_performance",
+        [Step("forward/mhd/alfven_spdp_runtime.py", ("--plot", "--node", "gh200"))],
+        ["../../../../pytests/mhd/figures/gh200/alfven_wave3D_dp_runtime.svg"],
+    ),
+    PaperFigure(
+        "isothermal_shock_tube",
+        [Step("forward/mhd/isothermal_shock_tube.py", ("--rerun",))],
+        ["figures/isothermal_shock_tube.svg"],
+    ),
+    PaperFigure(
+        "colliding_stream_slab",
+        [Step("forward/mhd/colliding_stream_slab.py", ("--rerun",))],
+        ["figures/colliding_stream_slab.svg"],
+    ),
+    PaperFigure(
+        "oblique_field_growth",
+        _OBLIQUE_STEPS,
+        ["figures/oblique_field_growth.svg"],
     ),
     PaperFigure(
         "turbulence",

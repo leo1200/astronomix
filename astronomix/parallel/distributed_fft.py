@@ -16,6 +16,15 @@ same steps backwards. Every device keeps a few blocks of its own size; nothing o
 ``fft_block`` and ``ifft_block`` transform the local block inside a ``shard_map`` over :func:`spectral_mesh`; the
 periodic Poisson solver of self-gravity and the shell spectra of ``analysis_helpers.sharded_spectra`` are built on
 them. ``distributed_fft`` and ``distributed_ifft`` are the same transforms for a whole field.
+
+Several devices per process: XLA creates the cuFFT plan of every transform at the first execution of a program,
+under a lock of cuFFT that all devices of the process share, and the plan loads a CUDA module, which waits for the
+kernels running on its device. If an exchange (an NCCL kernel) is in flight there, it waits for the other devices of
+the process, whose threads wait for the lock before they start their part of it: the program deadlocks (at random,
+depending on the order of the threads). The transforms therefore take a ``communicate`` flag: run a program once with
+a traced ``communicate`` set to False (every exchange and every sum over the mesh replaced by a local array of the
+same shape, no collective), which creates all plans, and then with True. With the Python value True (the default) the
+program has no conditionals. With one device per process the deadlock cannot occur.
 """
 
 # numerics
@@ -78,12 +87,38 @@ def check_decomposition(shape, mesh):
         )
 
 
-def fft_block(block):
+def communicated(collective, local, values, communicate):
+    """
+    ``collective(values)``, or with a traced ``communicate`` the conditional of ``collective`` and of ``local`` (a
+    local array of the same shape): the collective runs only where ``communicate`` is True.
+    """
+    if communicate is True:
+        return collective(values)
+    return jax.lax.cond(communicate, collective, local, values)
+
+
+def exchange(block, axis_name, split_axis, concat_axis, communicate=True):
+    """
+    The tiled ``all_to_all`` of the transforms over a mesh axis, inside a ``shard_map``; with ``communicate`` False a
+    local block of the same shape (the module docstring).
+    """
+
+    def collective(values):
+        return jax.lax.all_to_all(values, axis_name, split_axis=split_axis, concat_axis=concat_axis, tiled=True)
+
+    def local(values):
+        return jnp.concatenate(jnp.split(values, jax.lax.axis_size(axis_name), axis=split_axis), axis=concat_axis)
+
+    return communicated(collective, local, block, communicate)
+
+
+def fft_block(block, communicate=True):
     """
     The forward transform of the local block of a field, inside a ``shard_map`` over :func:`spectral_mesh`.
 
     Args:
         block: The local block (Nx / px, Ny / py, Nz) of a field in the layout ``FIELD_SPEC``.
+        communicate: True, or a traced boolean (the module docstring).
 
     Returns:
         The local block (Nx, Ny / px, Nz / py) of its discrete Fourier transform in the layout ``SPECTRUM_SPEC``.
@@ -92,28 +127,29 @@ def fft_block(block):
         spectrum = jnp.fft.fftn(block, axes=(1, 2))
     else:
         spectrum = jnp.fft.fft(block, axis=2)
-        spectrum = jax.lax.all_to_all(spectrum, Y_NAME, split_axis=2, concat_axis=1, tiled=True)
+        spectrum = exchange(spectrum, Y_NAME, 2, 1, communicate)
         spectrum = jnp.fft.fft(spectrum, axis=1)
-    spectrum = jax.lax.all_to_all(spectrum, X_NAME, split_axis=1, concat_axis=0, tiled=True)
+    spectrum = exchange(spectrum, X_NAME, 1, 0, communicate)
     return jnp.fft.fft(spectrum, axis=0)
 
 
-def ifft_block(spectrum):
+def ifft_block(spectrum, communicate=True):
     """
     The inverse transform of the local block of a spectrum, inside a ``shard_map`` over :func:`spectral_mesh`.
 
     Args:
         spectrum: The local block (Nx, Ny / px, Nz / py) of a spectrum in the layout ``SPECTRUM_SPEC``.
+        communicate: True, or a traced boolean (the module docstring).
 
     Returns:
         The real part of the local block (Nx / px, Ny / py, Nz) of the inverse transform, layout ``FIELD_SPEC``.
     """
     field = jnp.fft.ifft(spectrum, axis=0)
-    field = jax.lax.all_to_all(field, X_NAME, split_axis=0, concat_axis=1, tiled=True)
+    field = exchange(field, X_NAME, 0, 1, communicate)
     if jax.lax.axis_size(Y_NAME) == 1:
         return jnp.real(jnp.fft.ifftn(field, axes=(1, 2)))
     field = jnp.fft.ifft(field, axis=1)
-    field = jax.lax.all_to_all(field, Y_NAME, split_axis=1, concat_axis=2, tiled=True)
+    field = exchange(field, Y_NAME, 1, 2, communicate)
     return jnp.real(jnp.fft.ifft(field, axis=2))
 
 
@@ -132,33 +168,49 @@ def local_part(values, axis_name):
     return jax.lax.dynamic_slice(values, (jax.lax.axis_index(axis_name) * size,), (size,))
 
 
-def distributed_fft(field, mesh=None):
+def map_blocks(function, mesh, in_specs, out_specs, communicate=True):
+    """
+    ``function(*blocks, communicate)`` in a ``shard_map`` over ``mesh``, as a function of the whole arrays; a traced
+    ``communicate`` enters the ``shard_map`` as a replicated argument. The check of replication is off then: with
+    ``communicate`` False, a sum over the mesh (replicated) and its local stand-in (not) are the two branches of
+    one conditional, and an output declared replicated is the local result.
+    """
+    if communicate is True:
+        return _shard_map(lambda *blocks: function(*blocks, True), mesh=mesh, in_specs=in_specs, out_specs=out_specs)
+    mapped = _shard_map(function, mesh=mesh, in_specs=(*in_specs, PartitionSpec()), out_specs=out_specs,
+                        check_vma=False)
+    return lambda *arrays: mapped(*arrays, communicate)
+
+
+def distributed_fft(field, mesh=None, communicate=True):
     """
     The discrete Fourier transform of a real 3D field on a device mesh: ``jnp.fft.fftn(field)`` up to rounding.
 
     Args:
         field: The field (Nx, Ny, Nz), split like a field of the state (x over ``XAXIS``, y over ``YAXIS``).
         mesh: The state mesh, shape (1, px, py, 1); ``None`` for one device.
+        communicate: True, or a traced boolean (the module docstring).
 
     Returns:
         The complex spectrum (Nx, Ny, Nz) in the spectral layout ``SPECTRUM_SPEC`` of ``spectral_mesh(mesh)``.
     """
     mesh = spectral_mesh(mesh)
     check_decomposition(field.shape, mesh)
-    return _shard_map(fft_block, mesh=mesh, in_specs=FIELD_SPEC, out_specs=SPECTRUM_SPEC)(field)
+    return map_blocks(fft_block, mesh, (FIELD_SPEC,), SPECTRUM_SPEC, communicate)(field)
 
 
-def distributed_ifft(spectrum, mesh=None):
+def distributed_ifft(spectrum, mesh=None, communicate=True):
     """
     The inverse of :func:`distributed_fft`: ``jnp.real(jnp.fft.ifftn(spectrum))`` up to rounding.
 
     Args:
         spectrum: The spectrum (Nx, Ny, Nz) in the spectral layout.
         mesh: The state mesh, shape (1, px, py, 1); ``None`` for one device.
+        communicate: True, or a traced boolean (the module docstring).
 
     Returns:
         The real field (Nx, Ny, Nz) in the layout of the state.
     """
     mesh = spectral_mesh(mesh)
     check_decomposition(spectrum.shape, mesh)
-    return _shard_map(ifft_block, mesh=mesh, in_specs=SPECTRUM_SPEC, out_specs=FIELD_SPEC)(spectrum)
+    return map_blocks(ifft_block, mesh, (SPECTRUM_SPEC,), FIELD_SPEC, communicate)(spectrum)

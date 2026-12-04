@@ -111,6 +111,7 @@ from astronomix.data_classes.simulation_helper_data import (
 )
 from astronomix._geometry.boundaries import _boundary_handler
 from astronomix._pallas_helpers import pallas_mesh_context
+from astronomix._finite_difference._interface_fluxes._riemann_flux_pallas import _riemann_flux_pallas_supported
 
 # progress bar
 from astronomix.time_stepping._progress_bar import (
@@ -148,18 +149,36 @@ class LoopState(NamedTuple):
     sink_particles: Any = None
 
 
-def _compiler_options(config: SimulationConfig, dtype) -> Union[dict, NoneType]:
+def _compiler_options(config: SimulationConfig, primitive_state, params: SimulationParams) -> Union[dict, NoneType]:
     """
     The XLA options of the compiled time integration: the multi-output fusion
     pass off for the finite-difference scheme with a Riemann flux in float64 on
     a GPU. With the pass, XLA (jaxlib 0.9.2) builds a four-output loop kernel of
     the flux sweep that reads out of bounds (CUDA_ERROR_ILLEGAL_ADDRESS, seen
     with open boundaries on (N, 1, 1) cells, N >= 416).
+
+    One rule: the option is returned only where the flux runs in the array
+    form (the kernels not selected for the stage's grid: the native backend,
+    or a grid with ghost cells that no block tiles) and ``time_integration``
+    is the outermost ``jax.jit`` (neither the state nor the parameters are
+    tracers): JAX takes compiler options on the outermost ``jax.jit`` only.
+    So every float64 GPU path runs: the forward at the top level, under the
+    caller's ``jax.jit``, ``jax.grad`` and ``jax.jit(jax.grad)``. The pass
+    stays on with the kernels (no flux sweep in XLA) and under a caller's
+    transformation, where the array form's out-of-bounds read of the open
+    (N, 1, 1) case is not worked around.
     """
     riemann_flux = config.solver_mode == FINITE_DIFFERENCE and config.solver_config.scheme == RIEMANN_FLUX
-    if riemann_flux and dtype == jnp.float64 and jax.default_backend() == "gpu":
-        return {"xla_disable_hlo_passes": "multi_output_fusion"}
-    return None
+    if not (riemann_flux and primitive_state.dtype == jnp.float64 and jax.default_backend() == "gpu"):
+        return None
+    if any(isinstance(leaf, jax.core.Tracer) for leaf in jax.tree_util.tree_leaves((primitive_state, params))):
+        return None
+    stage_state = primitive_state
+    if config.boundary_handling != PERIODIC_ROLL:
+        stage_state = jax.eval_shape(lambda state: _pad(state, config), primitive_state)
+    if _riemann_flux_pallas_supported(stage_state, config):
+        return None
+    return {"xla_disable_hlo_passes": "multi_output_fusion"}
 
 
 def _raise_with_time_integration_hint(error: Exception, config: SimulationConfig):
@@ -400,7 +419,7 @@ def time_integration(
             # Turn an opaque out-of-memory / NaN failure into an actionable one.
             _raise_with_time_integration_hint(error, config)
 
-    compiler_options = _compiler_options(config, _state_dtype(primitive_state, config))
+    compiler_options = _compiler_options(config, primitive_state, params)
     if config.donate_state:
         time_integration_jit = jax.jit(
             _time_integration,
@@ -751,7 +770,8 @@ def _warn_if_clock_stalled(final_time, end_time):
     Host callback: warn when an adaptive run stopped before its end time.
 
     The adaptive loop stops early only when a step can no longer advance the
-    clock, so a final time below ``end_time`` means exactly that. Both
+    clock (a collapsed time step, ``_time_loop.integrate``), so a final time
+    below ``end_time`` means exactly that. Both
     arguments may carry a batch dimension (``time_integration`` under
     ``jax.vmap``).
 
@@ -866,11 +886,12 @@ def _integrate_core(
         sink_particles = state.sink_particles
         sinks_active = config.sink_particle_config.sink_particles
 
-        # determine the time step size
+        # determine the time step size (a constant of the derivative unless config.differentiate_time_step)
+        hold = (lambda value: value) if config.differentiate_time_step else jax.lax.stop_gradient
         if not config.fixed_timestep:
             if config.solver_mode == FINITE_VOLUME:
                 if config.source_term_aware_timestep:
-                    dt = jax.lax.stop_gradient(
+                    dt = hold(
                         _source_term_aware_time_step(
                             primitive_state,
                             config,
@@ -881,7 +902,7 @@ def _integrate_core(
                         )
                     )
                 else:
-                    dt = jax.lax.stop_gradient(
+                    dt = hold(
                         _cfl_time_step(
                             primitive_state,
                             config,
@@ -891,7 +912,7 @@ def _integrate_core(
                     )
             elif config.solver_mode == FINITE_DIFFERENCE:
                 if config.mhd:
-                    dt = jax.lax.stop_gradient(
+                    dt = hold(
                         _cfl_time_step_fd(
                             primitive_state,
                             config.grid_spacing,
@@ -904,7 +925,7 @@ def _integrate_core(
                         )
                     )
                 else:
-                    dt = jax.lax.stop_gradient(
+                    dt = hold(
                         _cfl_time_step_fd_hydro(
                             primitive_state,
                             config.grid_spacing,
@@ -1544,7 +1565,7 @@ def _time_integration_to_disk(
     run_segment_jit = jax.jit(
         _run_segment,
         static_argnames=["config", "registered_variables"],
-        compiler_options=_compiler_options(config, jnp.result_type(primitive_state)),
+        compiler_options=_compiler_options(config, primitive_state, params),
     )
 
     mesh_ctx = sharding.mesh if sharding is not None else nullcontext()

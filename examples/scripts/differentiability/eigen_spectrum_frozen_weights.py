@@ -5,14 +5,23 @@ The AD-linearized operator of ``eigen_initialization.py`` has growing eigenmodes
 of grid-scale transverse structure besides the physical Kelvin-Helmholtz mode.
 This diagnostic computes the single-mode spectra of the sharp and the smoothed
 interface twice: with the full linearization of the WENO reconstruction (the
-paper figure) and with its nonlinear weights, characteristic eigenvectors and
-splitting speed frozen (``weno_ad_frozen_weights``), i.e. the linearization of
-the linear scheme the primal step actually uses. It prints, per spectrum, the
-growing modes sorted by growth rate with their effective transverse
-wavenumber, and writes them to ``data/eigen_spectrum_frozen_weights.npz``.
+paper figure) and with ``weno_ad_frozen_weights``. For the WENO-Z flux
+splitting (``--scheme weno``) that freezes the nonlinear weights, the
+characteristic eigenvectors and the splitting speed, i.e. it is the
+linearization of the linear scheme the primal step actually uses. For the
+scheme with a Riemann flux (``--scheme riemann``, the default) it freezes the
+WENO5-Z weights of the face states only; the characteristic basis, the
+monotonicity-preserving bound, the Riemann flux, the smoothness switch of the
+cell-flux correction and the guard are differentiated as they are. The script
+prints, per spectrum, the growing modes sorted by growth rate with their
+effective transverse wavenumber, and writes them to
+``data/eigen_spectrum_frozen_weights.npz`` (``--scheme weno``) or
+``data/eigen_spectrum_frozen_weights_riemann.npz`` (``--scheme riemann``);
+``--double`` (double precision, needed for the scheme with a Riemann flux, see
+``eigen_initialization.py``) appends ``_fp64`` to the file name.
 
     sbatch --export=ALL,RUN_DIR=examples/scripts/differentiability \\
-        pytests/runners/gpu1.sh python eigen_spectrum_frozen_weights.py
+        pytests/runners/gpu1.sh python eigen_spectrum_frozen_weights.py --double
 """
 
 # general
@@ -28,13 +37,18 @@ import jax.numpy as jnp
 from astronomix.analysis_helpers.jacobians import single_xmode_rhs_jacobian2D
 
 # the KH setup of the paper figure (importing it selects the GPU)
+# (it also reads the scheme and the precision from the command line,
+# ``--scheme riemann|weno`` and ``--double``)
 from eigen_initialization import (
+    DOUBLE,
+    OUTPUT_SUFFIX,
+    SCHEME,
     effective_transverse_wavenumber,
     paper_setup,
     setup_khi_unperturbed_base,
 )
 
-DATA_FILE = Path(__file__).resolve().parent / "data" / "eigen_spectrum_frozen_weights.npz"
+DATA_FILE = Path(__file__).resolve().parent / "data" / f"eigen_spectrum_frozen_weights{OUTPUT_SUFFIX}.npz"
 
 #: Growth rates below this are taken as neutral (float32 round-off of the
 #: damped and the neutral modes of the homogeneous states).
@@ -53,8 +67,9 @@ def spectrum(setup, smooth_profiles, frozen_weights):
     Args:
         setup: The KH setup of the paper.
         smooth_profiles: The smoothed (True) or the sharp (False) interface.
-        frozen_weights: Linearize with the WENO weights, eigenvectors and
-            splitting speed frozen.
+        frozen_weights: Linearize with ``weno_ad_frozen_weights`` (WENO-Z
+            flux splitting: weights, eigenvectors and splitting speed frozen;
+            Riemann flux: the WENO5-Z weights frozen).
 
     Returns:
         The tuple ``(eigenvalues, wavenumber_ratio)``.
@@ -86,6 +101,7 @@ def spectrum(setup, smooth_profiles, frozen_weights):
 def main():
     """Compute, print and store the four spectra."""
     setup, _ = paper_setup()
+    print(f"scheme: {SCHEME}, {'double' if DOUBLE else 'single'} precision", flush=True)
     results = {}
     for smooth_profiles, interface in ((False, "sharp"), (True, "smoothed")):
         for frozen_weights, linearization in ((False, "full"), (True, "frozen")):

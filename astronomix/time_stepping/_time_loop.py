@@ -33,9 +33,10 @@ carries no domain knowledge and can be reused by any project:
 ``state`` and ``store`` are opaque pytrees to the driver.
 
 An adaptive loop runs until the clock reaches ``t_end``, but it also stops early
-when a step fails to advance the clock (``t + dt == t`` in float arithmetic once
-``dt`` has collapsed below the resolution of ``t``), which would otherwise spin
-the while loop forever. ``integrate`` then returns normally with ``t < t_end``;
+when a step fails to advance the clock (a collapsed ``dt``: in float64
+``t + dt == t``, below half a unit in the last place of ``t``; with the
+compensated float32 clock ``dt`` below 1/1024 of a unit), which would otherwise
+spin the while loop forever. ``integrate`` then returns normally with ``t < t_end``;
 reporting that is left to the caller.
 """
 
@@ -137,6 +138,18 @@ def integrate(
         early because a step could not advance the clock.
     """
     has_snapshots = snapshots is not None
+    # The clock. In float64 it is the plain sum t + dt. In any other precision
+    # it is a compensated (Kahan) sum: late in a long run the step is only a
+    # few units in the last place of t (float32, t = 2.5: one unit is 2.4e-7),
+    # and a plain sum then advances the clock by a whole number of units per
+    # step whatever dt is, off by up to tens of per cent from the integrated
+    # time, with the driving following the clock. The compensation carries the
+    # lost low-order part, so the clock stays within a unit of the integrated
+    # time. Float64 runs are bit for bit unchanged (the compensation slot is
+    # carried and stays zero).
+    clock_dtype = jnp.result_type(t_start, float)  # an integer t_start runs a float clock, as before
+    t_start = jnp.asarray(t_start, clock_dtype)
+    compensated = clock_dtype != jnp.float64
 
     def body(carry):
         # The carry has an extra snapshot-store slot only when snapshots are
@@ -144,10 +157,13 @@ def integrate(
         # snapshots are disabled) so ``step`` always receives a valid counter.
         # The trailing ``advanced`` flag records whether the previous step
         # moved the clock; the adaptive predicate stops when it goes False (a
-        # collapsed dt would otherwise spin the while loop forever, since in
-        # float arithmetic ``t + dt == t`` once dt is small enough). The body
+        # collapsed dt would otherwise spin the while loop forever: in float64
+        # ``t + dt == t`` once dt is small enough, for the compensated clock dt
+        # below 1/1024 of a unit in the last place of t). The body
         # recomputes the flag for the step it takes, so the previous one is
         # dropped here.
+        carry = carry[:-1]
+        compensation = carry[-1]
         carry = carry[:-1]
         if has_snapshots:
             t, state, snapshot_index, num_iterations, store = carry
@@ -172,8 +188,19 @@ def integrate(
             t, state, snapshot_index, num_iterations = carry
 
         dt, state = step(t, state, snapshot_index, num_iterations)
-        t_new = t + dt
-        advanced = t_new > t
+        if compensated:
+            increment = dt - compensation
+            t_new = t + increment
+            compensation = (t_new - t) - increment
+            # The clock moves in true time while dt exceeds 1/1024 of a unit
+            # in the last place of t, even when t itself does not change in
+            # this step; a dt below that counts as a collapsed step.
+            t_held = jax.lax.stop_gradient(t)  # nextafter has no differentiation rule; the flag is not differentiated
+            unit = jnp.nextafter(t_held, jnp.asarray(jnp.inf, t.dtype)) - t_held
+            advanced = (t_new > t) | (dt > unit / 1024.0)
+        else:
+            t_new = t + dt
+            advanced = t_new > t
         t = t_new
         num_iterations = num_iterations + 1
 
@@ -181,13 +208,14 @@ def integrate(
             jax.debug.callback(progress, t, t_end)
 
         if has_snapshots:
-            return (t, state, snapshot_index, num_iterations, store, advanced)
-        return (t, state, snapshot_index, num_iterations, advanced)
+            return (t, state, snapshot_index, num_iterations, store, compensation, advanced)
+        return (t, state, snapshot_index, num_iterations, compensation, advanced)
 
+    compensation_start = jnp.zeros((), clock_dtype)
     if has_snapshots:
-        carry = (t_start, state, 0, 0, snapshots.store, jnp.asarray(True))
+        carry = (t_start, state, 0, 0, snapshots.store, compensation_start, jnp.asarray(True))
     else:
-        carry = (t_start, state, 0, 0, jnp.asarray(True))
+        carry = (t_start, state, 0, 0, compensation_start, jnp.asarray(True))
 
     def clock_running(carry):
         """The adaptive loop predicate: the clock (first carry slot) has not
@@ -212,7 +240,7 @@ def integrate(
     else:
         raise ValueError(f"Unknown loop backend: {backend}")
 
-    carry = carry[:-1]
+    carry = carry[:-2]  # the advanced flag and the clock's compensation
     if has_snapshots:
         t, state, snapshot_index, num_iterations, store = carry
         # The evenly spaced ``should_record`` grid never lands exactly on

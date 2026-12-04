@@ -4,11 +4,22 @@ example"): code units, the MHD configuration, the driven turbulent background,
 the logo target and the projected-density loss.
 
 Shared by the optimisation driver, the gradient-cost probe and the panel
-renderer, so that all of them integrate exactly the same equations. The solver
-is the baseline finite-difference scheme (WENO-Z weights, positivity-preserving
-WENO at C_cfl = 0.75 with SSPRK4) on the Pallas backend; reverse-mode
-derivatives go through the native-JAX tangent of the Pallas kernels or, with
-``pallas_adjoint``, through the Pallas adjoint of the ideal-MHD WENO flux.
+renderer, so that all of them integrate exactly the same equations. Two
+finite-difference schemes can be chosen (``scheme``), both on the Pallas
+backend with SSPRK4:
+
+- ``"weno"``: the flux-splitting baseline (WENO-Z weights, positivity-preserving
+  WENO at C_cfl = 0.75). Reverse-mode derivatives go through the native-JAX
+  tangent of the Pallas kernels or, with ``pallas_adjoint``, through the Pallas
+  adjoint of the ideal-MHD WENO flux.
+- ``"riemann"``: the Riemann-flux scheme (the preset ``FD_RIEMANN_IDEAL_GAS``:
+  bounded HLLD flux, flux-form constrained transport) at C_cfl = 1. Reverse-mode
+  derivatives go through the transposed array-form tangent of its kernels or,
+  with ``pallas_adjoint``, through the adjoint kernels of its interface flux.
+  With ``straight_through`` (``FDSolverConfig.ad_smooth_sibling``) the values
+  stay those of the scheme and the derivative is the exact derivative of its
+  smooth sibling at the same state: the exact derivative of the scheme itself
+  does not follow finite differences of a turbulent run.
 """
 
 # general
@@ -35,6 +46,7 @@ from astronomix import (
     FORWARDS,
     PALLAS,
     PERIODIC_BOUNDARY,
+    RIEMANN_FLUX,
 )
 
 # astronomix containers
@@ -48,6 +60,9 @@ from astronomix import (
     SimulationParams,
 )
 from astronomix import TurbulenceDrivingConfig, TurbulenceDrivingParams
+
+# astronomix presets
+from astronomix import FD_RIEMANN_IDEAL_GAS
 
 # astronomix functions
 from astronomix import (
@@ -73,8 +88,14 @@ TURBULENT_VELOCITY_DISPERSION = 0.42
 # Duration of the driven phase (~3.5 crossing times at v_rms ~ 0.42 v_0).
 DRIVING_TIME = (24 * 1e4 * u.yr).to(CODE_UNITS.code_time).value
 
-# Positivity-preserving WENO is provably positive up to C_cfl = 0.75 with SSPRK4.
-COURANT_NUMBER = 0.75
+# The schemes of the problem and the scheme a caller gets without choosing one.
+SCHEMES = ("riemann", "weno")
+DEFAULT_SCHEME = "weno"
+
+# Positivity-preserving WENO is provably positive up to C_cfl = 0.75 with SSPRK4;
+# the Riemann-flux scheme runs at C_cfl = 1.
+COURANT_NUMBERS = {"weno": 0.75, "riemann": 1.0}
+COURANT_NUMBER = COURANT_NUMBERS["weno"]
 
 LOGO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo.png")
 
@@ -88,6 +109,8 @@ def make_config(
     return_snapshots=False,
     backend=PALLAS,
     pallas_adjoint=False,
+    scheme=DEFAULT_SCHEME,
+    straight_through=False,
 ):
     """
     The MHD simulation configuration of the problem (not yet finalized).
@@ -100,17 +123,32 @@ def make_config(
         rematerialize_stages: Rematerialise the Runge-Kutta stages in the backward.
         return_snapshots: Return snapshot data (used to count time steps).
         backend: The backend of the primal (PALLAS or NATIVE_JAX).
-        pallas_adjoint: Differentiate the WENO flux of the reverse-mode time
-            loop with its Pallas adjoint (``BackendConfig.pallas_adjoint``)
-            instead of the transposed native tangent.
+        pallas_adjoint: Differentiate the flux of the reverse-mode time loop
+            with its Pallas adjoint (``BackendConfig.pallas_adjoint``) instead
+            of the transposed native tangent.
+        scheme: ``"weno"`` (flux splitting with positivity-preserving WENO) or
+            ``"riemann"`` (the preset ``FD_RIEMANN_IDEAL_GAS``).
+        straight_through: With ``scheme="riemann"``: the straight-through
+            derivative (``FDSolverConfig.ad_smooth_sibling``): values of the
+            scheme, derivative of its smooth sibling. With ``pallas_adjoint``
+            the reverse rule of the flux is the sibling's adjoint kernels,
+            else the transposed array-form tangent of the sibling.
 
     Returns:
         The SimulationConfig.
     """
+    if scheme not in SCHEMES:
+        raise ValueError(f"scheme must be one of {SCHEMES}, got {scheme!r}")
+    if straight_through and scheme != "riemann":
+        raise ValueError("straight_through is an option of scheme='riemann'.")
     periodic = BoundarySettings1D(PERIODIC_BOUNDARY, PERIODIC_BOUNDARY)
+    if scheme == "riemann":
+        solver_config = FD_RIEMANN_IDEAL_GAS._replace(ad_smooth_sibling=straight_through)
+    else:
+        solver_config = FDSolverConfig(weno_z=True, weno_positivity_preserving=True)
     return SimulationConfig(
         mhd=True,
-        solver_config=FDSolverConfig(weno_z=True, weno_positivity_preserving=True),
+        solver_config=solver_config,
         backend_config=BackendConfig(backend=backend, pallas_adjoint=pallas_adjoint),
         progress_bar=False,
         donate_state=False,
@@ -127,18 +165,33 @@ def make_config(
     )
 
 
-def make_params(t_end):
+def scheme_of(config):
+    """
+    The scheme name of a configuration from ``make_config``.
+
+    Args:
+        config: The (finalized or not) configuration.
+
+    Returns:
+        ``"riemann"`` or ``"weno"``.
+    """
+    return "riemann" if config.solver_config.scheme == RIEMANN_FLUX else "weno"
+
+
+def make_params(t_end, scheme=DEFAULT_SCHEME):
     """
     The simulation parameters of the problem.
 
     Args:
         t_end: End time of the integration in code units.
+        scheme: The scheme of the configuration the parameters are used with
+            (it sets the Courant number).
 
     Returns:
         The SimulationParams (the driving parameters only act with the driving on).
     """
     return SimulationParams(
-        C_cfl=COURANT_NUMBER,
+        C_cfl=COURANT_NUMBERS[scheme],
         dt_max=0.1,
         gamma=5 / 3,
         t_end=t_end,
@@ -200,7 +253,7 @@ def build_state(config, registered_variables, density, velocity, pressure, magne
     )
 
 
-def driven_turbulence(num_cells, cache_path):
+def driven_turbulence(num_cells, cache_path, scheme=DEFAULT_SCHEME):
     """
     The saturated turbulent state after the driven phase, generated once and
     cached (the stochastic driving is deterministic, so the cache is exact).
@@ -208,6 +261,7 @@ def driven_turbulence(num_cells, cache_path):
     Args:
         num_cells: Cells per dimension.
         cache_path: The .npy file of the cached state.
+        scheme: The scheme the state is driven with when it is not cached.
 
     Returns:
         The turbulent primitive state and the wall time of its generation [s]
@@ -215,7 +269,7 @@ def driven_turbulence(num_cells, cache_path):
     """
     if os.path.exists(cache_path):
         return jnp.asarray(np.load(cache_path)), 0.0
-    registered_variables, config = finalized(make_config(num_cells, turbulence_driving=True))
+    registered_variables, config = finalized(make_config(num_cells, turbulence_driving=True, scheme=scheme))
     shape = (num_cells,) * 3
     zero = jnp.zeros(shape)
     uniform_state = build_state(
@@ -228,7 +282,7 @@ def driven_turbulence(num_cells, cache_path):
     )
     start = timer()
     turbulence = jax.block_until_ready(
-        time_integration(uniform_state, config, make_params(DRIVING_TIME), registered_variables)
+        time_integration(uniform_state, config, make_params(DRIVING_TIME, scheme), registered_variables)
     )
     generation_time = timer() - start
     os.makedirs(os.path.dirname(os.path.abspath(cache_path)), exist_ok=True)
@@ -306,7 +360,7 @@ def make_loss(turbulence, config, registered_variables, t_end, target):
         turbulence[magnetic_index.y],
         turbulence[magnetic_index.z],
     ])
-    params = make_params(t_end)
+    params = make_params(t_end, scheme_of(config))
 
     def loss(velocity):
         initial_state = build_state(

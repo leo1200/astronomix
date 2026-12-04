@@ -32,9 +32,27 @@ cell-centred field through the face-to-centre interpolation instead. The WENO
 weights compare the smoothness indicators with ``CT_WENO_EPSILON_RELATIVE``
 times the largest squared value of the stencil, so they do not depend on the
 field strength in code units.
+
+With ``FDSolverConfig.smooth_limiters`` the relative epsilon follows the shock
+sensor sigma of the stage (``_riemann_flux.edge_limiter_sensors``; 1 in smooth
+flow, 0 at a shock),
+
+    exp((1 - sigma) ln(CT_WENO_EPSILON_RELATIVE) + sigma ln(CT_WENO_EPSILON_RELATIVE_SMOOTH)),
+
+so that the weights are near the linear ones in smooth flow and those of the
+default scheme at shocks (``_sensor_weighted_epsilon``). The face values of
+the interface flux use the same form with their own two constants and a wider
+sensor (``_riemann_flux._limiters``).
+
+With ``FDSolverConfig.ad_smooth_sibling`` the edge EMFs have the values of the
+configured scheme and the derivative of the EMFs of its smooth sibling at the
+same arguments (``_edge_emfs_of_the_scheme``, ``_straight_through.py``); the
+curl of the EMFs and the energy flux behind them are differentiated as they
+are.
 """
 
 # general
+import math
 from functools import partial
 
 # jax
@@ -49,6 +67,7 @@ from astronomix.variable_registry.registered_variables import RegisteredVariable
 # astronomix functions
 from astronomix._finite_difference._magnetic_update._energy_flux import ct_energy_flux_rhs, edge_emf_curl
 from astronomix._finite_difference._ratio_rules import _floored_ratio, _ratio
+from astronomix._finite_difference._straight_through import sibling_config, with_derivative_of_sibling
 from astronomix._fluid_equations._eigen_mhd_baro import zero_safe_sqrt
 from astronomix._stencil_operations._stencil_operations import _shift
 
@@ -63,6 +82,10 @@ EPSILON_FLOOR = 1e-30
 #: The WENO epsilon of the edge interpolations relative to the largest squared
 #: value of the stencil.
 CT_WENO_EPSILON_RELATIVE = 1e-6
+
+#: The relative WENO epsilon of the edge interpolations in smooth flow with
+#: ``FDSolverConfig.smooth_limiters`` (where the shock sensor is one).
+CT_WENO_EPSILON_RELATIVE_SMOOTH = 1e-2
 
 
 def _value_at(field, offset, axis):
@@ -163,12 +186,32 @@ def _weno7z_point_interpolation(f0, f1, f2, f3, f4, f5, f6, epsilon, frozen=Fals
     return (alpha0 * p0 + alpha1 * p1 + alpha2 * p2 + alpha3 * p3) / (alpha0 + alpha1 + alpha2 + alpha3)
 
 
-def _weno7z_point_pair(field, axis, frozen_weights):
+def _sensor_weighted_epsilon(sigma, sharp: float, smooth: float):
+    """
+    A relative WENO epsilon with ``FDSolverConfig.smooth_limiters``, between
+    the default value ``sharp`` and the smooth-flow value ``smooth`` on a
+    logarithmic scale,
+
+        exp((1 - sigma) ln(sharp) + sigma ln(smooth)),
+
+    ``sigma`` the shock sensor (1 in smooth flow, 0 at a shock). The edge
+    values of the constrained transport take it with
+    ``CT_WENO_EPSILON_RELATIVE`` and ``CT_WENO_EPSILON_RELATIVE_SMOOTH``, the
+    face values of the interface flux with the two constants of
+    ``_riemann_flux.py``.
+    """
+    log_sharp = math.log(sharp)
+    log_smooth = math.log(smooth)
+    return jnp.exp(log_sharp + sigma * (log_smooth - log_sharp))
+
+
+def _weno7z_point_pair(field, axis, frozen_weights, relative_epsilon):
     """
     Left- and right-biased seventh-order WENO-Z point interpolations of
     ``field`` to the half points i + 1/2 along ``axis``, with the epsilon
-    ``CT_WENO_EPSILON_RELATIVE max(field^2)`` over the eight cells of both
-    stencils.
+    ``relative_epsilon max(field^2)`` over the eight cells of both stencils
+    (``relative_epsilon``: ``CT_WENO_EPSILON_RELATIVE`` or, with the smooth
+    limiters, the field of ``_sensor_weighted_epsilon`` at the half points).
     """
     left = [_value_at(field, o, axis) for o in range(-3, 4)]
     right = [_value_at(field, o, axis) for o in range(4, -3, -1)]
@@ -176,24 +219,26 @@ def _weno7z_point_pair(field, axis, frozen_weights):
     for o in range(-3, 5):
         f2 = _value_at(field, o, axis) ** 2
         scale2 = f2 if scale2 is None else jnp.maximum(scale2, f2)
-    epsilon = CT_WENO_EPSILON_RELATIVE * scale2 + EPSILON_FLOOR
+    epsilon = relative_epsilon * scale2 + EPSILON_FLOOR
     return (
         _weno7z_point_interpolation(*left, epsilon, frozen_weights),
         _weno7z_point_interpolation(*right, epsilon, frozen_weights),
     )
 
 
-def _hll_transport_flux(face_velocity, field, cold_speed, axis, active, frozen_weights):
+def _hll_transport_flux(face_velocity, field, cold_speed, axis, active, frozen_weights, relative_epsilon):
     """
     The two-state HLL transport flux G of ``field`` along ``axis`` at the half
     points i + 1/2 (module docstring), from the face velocity, the face field
     and the cold speed at the faces. Along a collapsed axis the field is
     uniform and the flux is ``face_velocity * field`` itself.
+    ``relative_epsilon`` is the relative WENO epsilon of both interpolations
+    (``_weno7z_point_pair``).
     """
     if not active:
         return face_velocity * field
-    vL, vR = _weno7z_point_pair(face_velocity, axis, frozen_weights)
-    bL, bR = _weno7z_point_pair(field, axis, frozen_weights)
+    vL, vR = _weno7z_point_pair(face_velocity, axis, frozen_weights, relative_epsilon)
+    bL, bR = _weno7z_point_pair(field, axis, frozen_weights, relative_epsilon)
     c = jnp.maximum(cold_speed, _value_at(cold_speed, 1, axis))
     a_plus = jnp.maximum(0.0, jnp.maximum(vL, vR) + c)
     a_minus = jnp.maximum(0.0, c - jnp.minimum(vL, vR))
@@ -221,9 +266,17 @@ def _edge_emfs(
     params: SimulationParams,
     config: SimulationConfig,
     registered_variables: RegisteredVariables,
+    limiter_sensors=None,
 ):
     """
     The edge EMFs of the flux-form WENO CT.
+
+    With ``FDSolverConfig.smooth_limiters`` the relative WENO epsilon of the
+    two interpolations along an axis is ``_sensor_weighted_epsilon`` between
+    ``CT_WENO_EPSILON_RELATIVE`` and ``CT_WENO_EPSILON_RELATIVE_SMOOTH``, sigma
+    the shock sensor of the stage at the half points along that axis
+    (``limiter_sensors``, on the cell grid) and, for a field on the faces of
+    an active axis, the smaller value of the two cells next to the face.
 
     Args:
         conserved_state: The conserved state (velocities and cold speed).
@@ -233,12 +286,21 @@ def _edge_emfs(
         params: The simulation parameters.
         config: The simulation configuration.
         registered_variables: The registered variables.
+        limiter_sensors: The shock sensors of the axes
+            (``_riemann_flux.edge_limiter_sensors``), read with
+            ``smooth_limiters`` only.
 
     Returns:
         The edge EMFs (E_x at the x-edges, E_y, E_z).
     """
     active = [axis < int(config.dimensionality) for axis in range(3)]
     frozen_weights = config.solver_config.weno_ad_frozen_weights
+    smooth_limiters = config.solver_config.smooth_limiters
+    if smooth_limiters and limiter_sensors is None:
+        raise ValueError(
+            "smooth_limiters: the constrained transport needs the shock sensors of the stage "
+            "(_riemann_flux.edge_limiter_sensors)."
+        )
     velocity, cold_speed = _cell_velocity_and_cold_speed(conserved_state, params, registered_variables)
     faces = (bx_interface, by_interface, bz_interface)
 
@@ -248,12 +310,59 @@ def _edge_emfs(
         if active[component]:
             face_velocity = _interp_center_to_face_6(face_velocity, component)
             face_speed = jnp.maximum(cold_speed, _value_at(cold_speed, 1, component))
-        return _hll_transport_flux(face_velocity, faces[component], face_speed, along, active[along], frozen_weights)
+        relative_epsilon = CT_WENO_EPSILON_RELATIVE
+        if smooth_limiters and active[along]:
+            sigma = limiter_sensors[along]
+            if active[component]:
+                sigma = jnp.minimum(sigma, _value_at(sigma, 1, component))
+            relative_epsilon = _sensor_weighted_epsilon(
+                sigma, CT_WENO_EPSILON_RELATIVE, CT_WENO_EPSILON_RELATIVE_SMOOTH
+            )
+        return _hll_transport_flux(
+            face_velocity, faces[component], face_speed, along, active[along], frozen_weights, relative_epsilon
+        )
 
     emf_z = transport_flux(XAXIS, YAXIS) - transport_flux(YAXIS, XAXIS)
     emf_x = transport_flux(YAXIS, ZAXIS) - transport_flux(ZAXIS, YAXIS)
     emf_y = transport_flux(ZAXIS, XAXIS) - transport_flux(XAXIS, ZAXIS)
     return emf_x, emf_y, emf_z
+
+
+def _edge_emfs_of_the_scheme(
+    conserved_state,
+    interface_fields,
+    params: SimulationParams,
+    config: SimulationConfig,
+    registered_variables: RegisteredVariables,
+    limiter_sensors=None,
+):
+    """
+    The edge EMFs of the configured scheme (``_edge_emfs``). With
+    ``FDSolverConfig.ad_smooth_sibling`` they carry the derivative of the EMFs
+    of the smooth sibling at the same arguments (the straight-through rule):
+    the sibling's relative WENO epsilon follows its shock sensors, which it
+    forms from the state itself (``_riemann_flux.velocity_fall`` and
+    ``edge_limiter_sensors``, as a stage with ``smooth_limiters`` does). A
+    run that is not differentiated evaluates ``_edge_emfs`` alone.
+    """
+    if not config.solver_config.ad_smooth_sibling:
+        return _edge_emfs(conserved_state, *interface_fields, params, config, registered_variables, limiter_sensors)
+    sibling = sibling_config(config)
+
+    def scheme(state, bx, by, bz, parameters):
+        return _edge_emfs(state, bx, by, bz, parameters, config, registered_variables, limiter_sensors)
+
+    def smooth_sibling(state, bx, by, bz, parameters):
+        # imported here: ``_riemann_flux`` imports this module at its top
+        from astronomix._finite_difference._interface_fluxes._riemann_flux import edge_limiter_sensors, velocity_fall
+
+        falls = velocity_fall(state, parameters, sibling, registered_variables)
+        sensors = edge_limiter_sensors(state, falls, parameters, sibling, registered_variables)
+        return _edge_emfs(state, bx, by, bz, parameters, sibling, registered_variables, sensors)
+
+    return with_derivative_of_sibling(
+        (conserved_state, *interface_fields, params), scheme=scheme, sibling=smooth_sibling
+    )
 
 
 @partial(jax.jit, static_argnames=["registered_variables", "config"])
@@ -267,6 +376,7 @@ def flux_form_ct_rhs(
     params: SimulationParams,
     config: SimulationConfig,
     registered_variables: RegisteredVariables,
+    limiter_sensors=None,
 ):
     """
     Increments of the interface fields over ``dt_tilde`` from the flux-form
@@ -282,13 +392,16 @@ def flux_form_ct_rhs(
         params: The simulation parameters.
         config: The simulation configuration.
         registered_variables: The registered variables.
+        limiter_sensors: The shock sensors of the stage for the edge values
+            (``_riemann_flux.edge_limiter_sensors``); with
+            ``FDSolverConfig.smooth_limiters`` only.
 
     Returns:
         The increments of the interface fields (bx, by, bz).
     """
     increments, _ = _increments(
         conserved_state, (bx_interface, by_interface, bz_interface), dt_tilde, grid_spacing,
-        params, config, registered_variables, with_energy=False,
+        params, config, registered_variables, with_energy=False, limiter_sensors=limiter_sensors,
     )
     return increments[0], increments[1], increments[2]
 
@@ -303,6 +416,7 @@ def flux_form_ct_rhs_with_energy(
     params: SimulationParams,
     config: SimulationConfig,
     registered_variables: RegisteredVariables,
+    limiter_sensors=None,
 ):
     """
     ``flux_form_ct_rhs`` together with the CT half of the Poynting-consistent
@@ -319,6 +433,9 @@ def flux_form_ct_rhs_with_energy(
         params: The simulation parameters.
         config: The simulation configuration.
         registered_variables: The registered variables.
+        limiter_sensors: The shock sensors of the stage for the edge values
+            (``_riemann_flux.edge_limiter_sensors``); with
+            ``FDSolverConfig.smooth_limiters`` only.
 
     Returns:
         The increments of the interface fields (bx, by, bz) and the energy
@@ -326,7 +443,7 @@ def flux_form_ct_rhs_with_energy(
     """
     increments, energy = _increments(
         conserved_state, (bx_interface, by_interface, bz_interface), dt_tilde, grid_spacing,
-        params, config, registered_variables, with_energy=True,
+        params, config, registered_variables, with_energy=True, limiter_sensors=limiter_sensors,
     )
     return increments[0], increments[1], increments[2], energy
 
@@ -340,6 +457,7 @@ def _increments(
     config: SimulationConfig,
     registered_variables: RegisteredVariables,
     with_energy: bool,
+    limiter_sensors=None,
 ):
     """
     The increments of the interface fields and, with ``with_energy``, the CT
@@ -347,7 +465,11 @@ def _increments(
     ``_flux_form_ct_pallas_supported`` holds, the kernels of
     ``_flux_form_ct_pallas.py`` and ``_energy_flux_pallas.py`` compute the
     values in one call (the EMFs exist only between them) and a derivative
-    takes the array form below.
+    takes the array form below (with ``ad_smooth_sibling`` its EMFs carry the
+    derivative of the sibling's, ``_edge_emfs_of_the_scheme``). The kernels
+    hold the default limiters: ``finalize_config`` refuses ``smooth_limiters``
+    with the Pallas backend, so ``limiter_sensors`` is read by the array form
+    alone.
 
     Args:
         conserved_state: The conserved state.
@@ -358,6 +480,8 @@ def _increments(
         config: The simulation configuration.
         registered_variables: The registered variables.
         with_energy: Whether the energy increment is computed.
+        limiter_sensors: The shock sensors of the stage for the edge values
+            (with ``FDSolverConfig.smooth_limiters`` only).
 
     Returns:
         The increments of the interface fields and the energy increment
@@ -368,7 +492,9 @@ def _increments(
     dimensionality = int(config.dimensionality)
 
     def array_form(state, fields, time_step, spacing, parameters):
-        emfs = _edge_emfs(state, fields[0], fields[1], fields[2], parameters, config, registered_variables)
+        emfs = _edge_emfs_of_the_scheme(
+            state, (fields[0], fields[1], fields[2]), parameters, config, registered_variables, limiter_sensors
+        )
         increments = edge_emf_curl(emfs, time_step / spacing, dimensionality)
         if not with_energy:
             return increments, None

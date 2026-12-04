@@ -517,7 +517,15 @@ class BackendConfig(NamedTuple):
     #: the positivity-preserving recombination of MHD in native JAX) instead of
     #: the transpose of the native-JAX tangent, which also re-runs the native
     #: forward for its linearisation (the hydro gradient is ~4x faster at
-    #: 128^3-256^3). Opt-in, because it differentiates with respect to the state
+    #: 128^3-256^3). The same for the interface flux of ``scheme = RIEMANN_FLUX``
+    #: (every form and gas of its kernels): ``jax.vjp`` of the window functions
+    #: of its flux and guard kernels inside adjoint kernels, with the cotangents
+    #: of the face field, the reference step and eta; on a device mesh its
+    #: stage then runs per axis instead of on padded shards. With
+    #: ``FDSolverConfig.ad_smooth_sibling`` (MHD form) the adjoint kernels are
+    #: those of the sibling's flux, behind the forward kernels of the
+    #: configured scheme.
+    #: Opt-in, because it differentiates with respect to the state
     #: (and the dual-energy ``g`` and the MHD inflow reference) only: the
     #: physical constants in ``params`` get a ZERO cotangent through the flux,
     #: and forward-mode AD (``jax.jvp``) through a BACKWARDS configuration then
@@ -692,6 +700,89 @@ class FDSolverConfig(NamedTuple):
     #: (``HLLEM_T`` for a barotropic gas; for the ideal gas ``HLLD_BOUNDED``
     #: in MHD, ``HLLC`` in hydrodynamics), one of these or ``HLL``.
     riemann_solver: int = RIEMANN_BY_EOS
+
+    #: Weight of the cell-flux correction of ``scheme = RIEMANN_FLUX``,
+    #: ``F^c = F^RS + s (-Delta^2 f / 24 + 7 Delta^4 f / 5760)``. ``True``
+    #: (the standard): one weight for all components, continuous in the
+    #: state, ``s = min(ramp(phi; 0.5, 0.75), ramp(r; 4, 6))`` with
+    #: ``ramp(x; on, off) = clip((off - x) / (off - on), 0, 1)``, phi the
+    #: largest velocity fall between two neighbours in fast speeds and r the
+    #: density ratio over the cells i - 2 .. i + 3: the full correction in
+    #: smooth flow, none at a shock or a strong density jump. ``False`` (the
+    #: earlier scheme, as an option): the smoothness switch per flux
+    #: component, s = 0 where ``max_k IS_k > 2 min_k IS_k`` for the three
+    #: Jiang-Shu indicators of the cell fluxes on the window i - 2 .. i + 2
+    #: or i - 1 .. i + 3, else s = 1 (a ratio of indicators: ripples of any
+    #: amplitude switch the correction off). The ramp reads one cell more to
+    #: either side than the switch (ghost layers in hydrodynamics: 5, with the
+    #: switch 4).
+    #: Read with ``scheme = RIEMANN_FLUX`` only; with
+    #: ``WENO_FLUX_SPLITTING`` the field keeps its default.
+    correction_ramp: bool = True
+
+    #: Basis blend of ``scheme = RIEMANN_FLUX`` (MHD form): the face values of
+    #: the characteristic reconstruction go over into the component-wise ones
+    #: where the transverse field vanishes, ``V = V^c + mu (V - V^c)`` with
+    #: ``mu = clip(|B_t| / (0.05 |B|), 0, 1)`` of the interface state and V^c
+    #: the WENO5-Z value with the MP bound of each primitive component. The
+    #: characteristic basis turns with B_t / |B_t| and is not Lipschitz in the
+    #: state at B_t = 0; with the blend the face values are. ``False`` (the
+    #: standard): the characteristic values everywhere.
+    basis_blend: bool = False
+
+    #: Smooth limiters of ``scheme = RIEMANN_FLUX``, for differentiable runs:
+    #: the limiters of the reconstruction are those of the default scheme at
+    #: shocks and are relaxed in smooth flow, steered by the shock sensor of
+    #: the correction weight with lower ramps,
+    #: ``sigma = min(ramp(phi; 0.15, 0.3), ramp(r; 2, 4))`` (phi the largest
+    #: velocity fall in fast speeds, r the density ratio over the cells of the
+    #: stencil; 1 in smooth flow, 0 at a shock). For the face values sigma is
+    #: the smallest value over three faces on either side along the sweep, so
+    #: that the faces next to a marked one are marked as well. With it
+    #: (a) the epsilon of the WENO5-Z weights of the face values, relative to
+    #: the largest squared value of the stencil, is
+    #: ``exp((1 - sigma) ln 1e-6 + sigma ln 1e-2)``: the default 1e-6 at
+    #: marked faces, 1e-2 in smooth flow (weights near the linear ones below a
+    #: variation of about ten per cent); (b) every MP bound is weighted,
+    #: ``u + (1 - sigma) (MP(u) - u)``; (c) the relative epsilon of the WENO7-Z
+    #: edge weights of the constrained transport is
+    #: ``exp((1 - sigma) ln 1e-6 + sigma ln 1e-2)``, sigma over the eight
+    #: cells of the edge stencils. The default limiters react to ripples of
+    #: any amplitude, so that the exact derivative of a turbulent run is made
+    #: of their branches and does not follow finite differences; with this
+    #: option it does (to 2 % on a 64^3 inverse problem). The option CHANGES THE
+    #: FORWARD VALUES: it is another scheme in smooth flow, not a derivative
+    #: rule (a jump the sensor does not mark, such as a contact with a density
+    #: ratio below 2, gets small ripples). It implies ``correction_ramp`` and
+    #: ``basis_blend`` (``finalize_config`` sets them). The reach of the sensor
+    #: adds ghost layers (hydrodynamics 8 instead of 5, MHD 12 instead of 8).
+    #: In the array form only: the backend must be ``NATIVE_JAX``. To keep the
+    #: forward values of the configured scheme and take only the derivative of
+    #: this one, use ``ad_smooth_sibling``.
+    smooth_limiters: bool = False
+
+    #: Straight-through derivative of ``scheme = RIEMANN_FLUX``, for
+    #: differentiated runs: every value is the one of the configured scheme,
+    #: bit for bit, and every derivative is the exact derivative of its smooth
+    #: sibling evaluated at the same state. The sibling is the configured
+    #: scheme with ``correction_ramp``, ``basis_blend`` and ``smooth_limiters``.
+    #: The rule acts on the interface flux of every axis and on the edge EMFs
+    #: of the constrained transport: for a flux F of the configured scheme and
+    #: F~ of the sibling, the run takes F(q) and dF~/dq at the same q. The
+    #: derivative is then not the gradient of the forward map (whose limiters
+    #: decide at ripple amplitude, so that its exact derivative does not
+    #: follow finite differences of a turbulent run) but the tangent of a
+    #: neighbouring consistent scheme. A run that is not differentiated never
+    #: evaluates the sibling. Ghost layers as with ``smooth_limiters`` (the
+    #: derivative reads the sibling's stencil), also in a run that is not
+    #: differentiated: with ghost cells the padded grid is another one, and
+    #: the values equal those of the run without the option to rounding
+    #: instead of bit for bit. With the Pallas backend the
+    #: values come from the kernels of the configured scheme; the derivative is
+    #: the array form of the sibling, or, in the reverse mode with
+    #: ``BackendConfig.pallas_adjoint`` (MHD form), the adjoint kernels of the
+    #: sibling's interface flux.
+    ad_smooth_sibling: bool = False
 
 
 class PassiveScalarConfig(NamedTuple):
@@ -910,6 +1001,14 @@ class SimulationConfig(NamedTuple):
     #: with backwards differetiability and adaptive
     #: time stepping.
     num_checkpoints: int = 100
+
+    #: Differentiate through the CFL step of the adaptive loop: the derivative
+    #: of a run then includes the dependence of the step sizes on the state,
+    #: so it is the derivative of the map that finite differences of an
+    #: adaptive run measure. Off, the step sizes are constants of the
+    #: derivative (the derivative of the scheme along the step sequence of the
+    #: primal). The primal is the same either way.
+    differentiate_time_step: bool = False
 
     # ----------------------- output and runtime ------------------------
 
@@ -1167,14 +1266,30 @@ def _required_ghost_cells(config: SimulationConfig) -> int:
 
     solver = config.solver_config
     if solver.scheme == RIEMANN_FLUX:
-        # Every gas, both integrators (each fills the boundary before every right-hand side). One right-hand
-        # side reads four layers: the guarded flux at a face reads the cells from three below to four above it,
-        # the update of a cell therefore four cells to either side. In MHD each of those cells holds a field
-        # rebuilt from the faces three below to two above it (seven layers); the constrained transport and the
-        # energy flux read six, the resistive electromotive force (sixth-order difference of edge values 2.5,
-        # interpolation to the edge 1.5, sixth-order slope 3) seven. MHD is 3D only, so its count is 7 rounded
-        # up for the kernels: 8. The explicit sources are part of the right-hand side.
-        return _rounded_for_kernels(max(7 if config.mhd else 4, _module_reach(config)), config)
+        # Every gas, both integrators (each fills the boundary before every right-hand side). With the
+        # smoothness switch of the cell-flux correction (``correction_ramp=False``) one right-hand side reads
+        # four layers: the guarded flux at a face reads the cells from three below to four above it, the update
+        # of a cell therefore four cells to either side. In MHD each of those cells holds a field rebuilt from
+        # the faces three below to two above it (seven layers); the constrained transport and the energy flux
+        # read six, the resistive electromotive force (sixth-order difference of edge values 2.5, interpolation
+        # to the edge 1.5, sixth-order slope 3) seven. The explicit sources are part of the right-hand side.
+        layers = 7 if config.mhd else 4
+        if solver.correction_ramp:
+            # The standard, the ramped correction weight, reads the velocity falls: the flux F_H at a face reads
+            # the cells from three below to four above it, the guarded flux one face more to either side, the
+            # update of a cell therefore five cells to either side; in MHD with the rebuilt field eight. MHD is
+            # 3D only, so its count is rounded up for the kernels: 8 with the ramp and with the switch.
+            layers = 8 if config.mhd else 5
+        if solver.smooth_limiters or solver.ad_smooth_sibling:
+            # With ``smooth_limiters`` the sensor of the face values is the smallest value over three faces on
+            # either side, so F_H at a face reads the cells from six below to seven above it and the update of a
+            # cell eight cells to either side: 8 without a field, 11 in MHD with the rebuilt field. The shock
+            # sensor of the constrained transport reads the velocity falls of the cells up to seven away from an
+            # updated face (difference of edge values 2.5, the eight cells of the two edge stencils 3.5, the
+            # neighbour of the fall 1), and a fall the fast speed of its cell, with the rebuilt field: ten
+            # layers. MHD therefore 11. The derivative of ``ad_smooth_sibling`` reads the same stencil.
+            layers = 11 if config.mhd else 8
+        return _rounded_for_kernels(max(layers, _module_reach(config)), config)
 
     # WENO_FLUX_SPLITTING. Both integrators fill the boundary before every right-hand side, so the count is
     # the reach of one right-hand side. Cells of the state it reads to either side of the cell it updates:
@@ -1763,6 +1878,11 @@ def finalize_config(config: SimulationConfig, state_shape) -> SimulationConfig:
                 raise ValueError("time_integrator=SSPRK33 requires scheme=RIEMANN_FLUX.")
             if fd_config.riemann_solver != RIEMANN_BY_EOS:
                 raise ValueError("FDSolverConfig.riemann_solver is read with scheme=RIEMANN_FLUX only.")
+            # The options of the other scheme are not read: they keep their defaults (``correction_ramp`` is
+            # True by default, so the comparison is with the field defaults, not with False).
+            for name in ("correction_ramp", "basis_blend", "smooth_limiters", "ad_smooth_sibling"):
+                if getattr(fd_config, name) != FDSolverConfig._field_defaults[name]:
+                    raise ValueError(f"FDSolverConfig.{name} is read with scheme=RIEMANN_FLUX only.")
         elif fd_config.scheme == RIEMANN_FLUX:
             # What the scheme serves.
             if config.geometry != CARTESIAN or (config.mhd and config.dimensionality != 3):
@@ -1808,6 +1928,24 @@ def finalize_config(config: SimulationConfig, state_shape) -> SimulationConfig:
             for name, requested in not_checked.items():
                 if requested:
                     raise ValueError(f"scheme=RIEMANN_FLUX does not serve {name} yet.")
+            # The smooth limiters as a forward scheme exist in the array form only (the kernels of the
+            # constrained transport hold the default limiters).
+            if fd_config.smooth_limiters and config.backend_config.backend == PALLAS:
+                raise ValueError(
+                    "FDSolverConfig.smooth_limiters is implemented in the array form only: set "
+                    "BackendConfig(backend=NATIVE_JAX) (OPTIMAL_BACKEND resolves to PALLAS on a GPU of compute "
+                    "capability >= 8.0), or keep the forward scheme and take the derivative of the smooth scheme "
+                    "with ad_smooth_sibling."
+                )
+            if fd_config.smooth_limiters and fd_config.ad_smooth_sibling:
+                raise ValueError(
+                    "FDSolverConfig.ad_smooth_sibling takes the derivative of the scheme with smooth_limiters "
+                    "at the values of the configured scheme: with smooth_limiters the scheme is its own sibling."
+                )
+            # The smooth limiters are those of the scheme with the ramped correction weight and the basis blend.
+            if fd_config.smooth_limiters and not (fd_config.correction_ramp and fd_config.basis_blend):
+                fd_config = fd_config._replace(correction_ramp=True, basis_blend=True)
+                config = config._replace(solver_config=fd_config)
             # The constrained-transport kernels of the scheme follow the
             # backend: ``pallas_ct`` is derived here and what a user set is
             # replaced (the kernels of the scheme are one set, selected by

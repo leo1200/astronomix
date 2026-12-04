@@ -1,0 +1,24 @@
+[
+ {
+  "resolution": 256,
+  "l1_errors": 8.397775375e-05,
+  "l1_errors_primitive": 7.893743359846366e-05,
+  "runtimes": 281.75605965829146,
+  "iterations": 3342,
+  "zone_cycles_per_second": 398000000.0,
+  "milliseconds_per_cycle": 84.30761809045227,
+  "walltime_seconds": 281.0,
+  "process_seconds": 287.6819437450031,
+  "per_variable_errors": [
+   2.334395e-05,
+   0.0001096543,
+   9.752407e-05,
+   9.684636e-05,
+   4.273432e-05,
+   0.0001085511,
+   9.618941e-05,
+   9.697852e-05
+  ],
+  "input_text": "<job>\nproblem_id = cpaw\n<problem/cpaw>\ncompute_error = false\nb_par = 1.0\nb_perp = 0.1\npres = 0.1\nv_par = 0.0\ndir = 1\nang_2 = 0.7297276562269664\nang_3 = 1.1071487177940904\n<parthenon/mesh>\nrefinement = none\nnghost = 2\nnx1 = 512\nx1min = 0.0\nx1max = 3.0\nix1_bc = periodic\nox1_bc = periodic\nnx2 = 256\nx2min = 0.0\nx2max = 1.5\nix2_bc = periodic\nox2_bc = periodic\nnx3 = 256\nx3min = 0.0\nx3max = 1.5\nix3_bc = periodic\nox3_bc = periodic\nminimum_number_of_teams_for_boundary_kernel = 256\n<parthenon/meshblock>\nnx1 = 512\nnx2 = 256\nnx3 = 256\n<parthenon/time>\nintegrator = vl2\ncfl = 0.3\ntlim = 5.0\nnlim = -1\nperf_cycle_offset = 2\n<hydro>\nfluid = glmmhd\neos = adiabatic\nriemann = hlld\nreconstruction = plm\ngamma = 1.666666666666667\nscratch_level = 1\n"
+ }
+]

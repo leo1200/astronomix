@@ -39,9 +39,12 @@ def rerun_requested() -> bool:
     return "--rerun" in sys.argv
 
 
-# The solver colours of all figures of the paper, so the same solver reads as
-# the same colour from one figure to the next.
-FV_HLL_COLOR = paper_style.FV_HLLE_COLOR
-FV_HLLC_COLOR = paper_style.FV_COLOR
-FD_COLOR = paper_style.FD_COLOR
+# The two schemes of the paper, with the legend labels and line colours they
+# carry in every figure: R5-FD is the fifth-order finite-difference scheme with
+# a Riemann solver (preset ``FD_RIEMANN_IDEAL_GAS``, C_cfl = 1.0), VL2-FV the
+# AthenaPK baseline (preset ``ATHENAPK_VL2``, HLLC in hydrodynamics).
+R5FD_LABEL = "R5-FD"
+VL2FV_LABEL = "VL2-FV"
+R5FD_COLOR = "tab:red"
+VL2FV_COLOR = paper_style.FV_COLOR
 EXACT_COLOR = paper_style.REFERENCE_COLOR
