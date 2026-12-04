@@ -118,6 +118,12 @@ DOUBLE_STEP_TOLERANCE = 1e-12
 #: entries but the fraction ``ADJOINT_OUTLIERS``.
 ADJOINT_TOLERANCE = {"single": 1e-4, "double": 1e-11}
 ADJOINT_OUTLIERS = {"single": 1e-2, "double": 0.0}
+#: XLA options of the array-form reference in the adjoint-kernel test: the multi-output fusion pass off. With the
+#: pass, XLA (jaxlib 0.9.2, GH200) builds a five-output loop fusion of the single-precision reverse mode of the
+#: ideal-gas array form with the ramped correction weight that stops with CUDA_ERROR_MISALIGNED_ADDRESS (found
+#: 2026-12-03; the same program runs on the CPU, without the pass, and with the GPU assembler's optimisations off).
+#: ``time_integration`` turns the pass off for the float64 array form on a GPU for a related fault.
+REFERENCE_COMPILER_OPTIONS = {"xla_disable_hlo_passes": "multi_output_fusion"}
 #: The gradient of ``GRADIENT_STEPS`` fixed steps of ``GRADIENT_TIME_STEP`` from the rough state (float64): the
 #: adjoint kernels against the array-form tangent of the kernels, relative to the largest entry of the gradient.
 GRADIENT_STEPS = 3
@@ -349,7 +355,8 @@ def _flux_cotangents(config, params, registered_variables, state, faces, cotange
 def test_adjoint_kernels_equal_the_vjp_of_the_array_form(equation_of_state, precision, scheme):
     """
     The reverse mode of the interface flux with ``pallas_adjoint`` (the adjoint kernels) against the VJP of the
-    array form, per axis, at the conserved state of the rough state and a random cotangent.
+    array form, per axis, at the conserved state of the rough state and a random cotangent (the array form
+    compiled with ``REFERENCE_COMPILER_OPTIONS``).
     """
     with jax.enable_x64(precision == "double"):
         dtype = jnp.float64 if precision == "double" else jnp.float32
@@ -370,8 +377,10 @@ def test_adjoint_kernels_equal_the_vjp_of_the_array_form(equation_of_state, prec
             else:
                 state = conserved_state_from_primitive_isothermal(primitive[:first_face], config, registered_variables)
             cotangent = jax.random.normal(jax.random.key(7), state.shape, dtype)
-            cotangents = jax.jit(_flux_cotangents, static_argnums=(0, 2))
-            results[backend] = cotangents(config, params, registered_variables, state, faces, cotangent)
+            program = jax.jit(_flux_cotangents, static_argnums=(0, 2)).lower(
+                config, params, registered_variables, state, faces, cotangent
+            ).compile(compiler_options=REFERENCE_COMPILER_OPTIONS if backend == NATIVE_JAX else None)
+            results[backend] = program(params, state, faces, cotangent)
         for axis in range(3):
             for name, kernels, array_form in zip(
                 ("state", "face field", "reference step", "eta", "fall"), results[PALLAS][axis],
