@@ -94,12 +94,14 @@ STAGE_CASES = {
     "isothermal_2d_hll": (2, False, HLL, ISOTHERMAL, PERIODIC_BOUNDARY, 16, False),
 }
 #: Bound on the largest difference between a state cotangent of the adjoint kernels and the native VJP, relative to
-#: its largest value. Measured interpreted on a CPU in float64: at most 2.1e-14 over the cases and variants (the
-#: isothermal MHD stage with PLM; 1e-15 elsewhere).
-STAGE_TOLERANCE = {"double": 1e-12, "single": 1e-4}
+#: its largest value. Measured in float64 interpreted on a CPU: at most 2.1e-14 over the cases and variants (the
+#: isothermal MHD stage with PLM; 1e-15 elsewhere), compiled on a GH200: at most 6.5e-16; in float32 compiled on a
+#: GH200: at most 2.8e-07.
+STAGE_TOLERANCE = {"double": 1e-12, "single": 1e-5}
 #: The fraction of entries that may exceed the single-precision bound: near-ties of a selection (limiter branch,
-#: wave-fan region of HLLD) that the two programs decide differently, where the derivative jumps.
-STAGE_OUTLIERS = {"double": 0.0, "single": 1e-2}
+#: wave-fan region of HLLD) that the two programs could decide differently, where the derivative jumps (none in the
+#: measured cases).
+STAGE_OUTLIERS = {"double": 0.0, "single": 1e-3}
 #: The gradient of three fixed steps (float64): adjoint kernels against the native tangent, relative to the largest
 #: entry of the gradient.
 GRADIENT_STEPS = 3
