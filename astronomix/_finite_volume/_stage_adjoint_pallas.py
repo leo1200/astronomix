@@ -82,8 +82,9 @@ from astronomix._finite_volume._stage_pallas import (
 )
 from astronomix._pallas_helpers import (
     _as_3tuple_block_shape,
-    _current_pallas_mesh,
+    _pallas_call_sharded,
     _pallas_compiler_params,
+    _shard_cells,
     _tiling_grid,
     pl,
 )
@@ -103,9 +104,9 @@ def _fv_stage_adjoint_supported(state, config: SimulationConfig, registered_vari
     """
     Whether the adjoint kernels hold the stage of a configuration whose forward
     stage runs the fused kernel (``_fv_stage_pallas_supported``): not with the
-    extended Dedner source (a stencil source in the pointwise tail), not with
-    state rows outside the frame of an interface (carried densities), and on
-    one device (a device mesh is not tested yet).
+    extended Dedner source (a stencil source in the pointwise tail) and not
+    with state rows outside the frame of an interface (carried densities).
+    On a device mesh every kernel runs on the shards with its own halos.
 
     Args:
         state: The (padded) primitive state.
@@ -123,8 +124,7 @@ def _fv_stage_adjoint_supported(state, config: SimulationConfig, registered_vari
         frame_rows = {index for index in frame_indices if index is not None}
         if frame_rows != set(range(num_vars)):
             return False
-    mesh = _current_pallas_mesh()
-    return mesh is None or mesh.size <= 1
+    return True
 
 
 # -------------------------------------------------------------
@@ -137,12 +137,16 @@ def _fv_stage_adjoint_supported(state, config: SimulationConfig, registered_vari
 
 
 def _adjoint_grid(state, config: SimulationConfig):
-    """The block extents and the grid of the adjoint kernels on the (work layout of the) state."""
+    """
+    The cells the adjoint kernels write (the work layout of the state, on a
+    device mesh the cells of the shard that ``state`` holds with its halo), the
+    block extents and the grid.
+    """
     ndim = int(config.dimensionality)
-    extents = tuple(int(extent) for extent in state.shape[1:])
+    extents = _shard_cells(state.shape[1:])[1]
     block_extents = _as_3tuple_block_shape(config.backend_config.pallas_block_shape, ndim, spatial_shape=extents)
     grid = _tiling_grid(extents, block_extents[:ndim], "finite-volume stage adjoint")
-    return block_extents, grid
+    return extents, block_extents, grid
 
 
 def _adjoint_pallas_call(
@@ -174,8 +178,7 @@ def _adjoint_pallas_call(
         The tuple of the outputs.
     """
     ndim = int(config.dimensionality)
-    block_extents, grid = _adjoint_grid(state, config)
-    spatial_shape = tuple(int(extent) for extent in state.shape[1:])
+    spatial_shape, block_extents, grid = _adjoint_grid(state, config)
     arrays = inputs[: len(inputs) - num_scalars]
     in_specs = [pl.BlockSpec(array.shape, lambda *ids, rank=array.ndim: (0,) * rank) for array in arrays]
     in_specs += [pl.BlockSpec((), lambda *ids: ())] * num_scalars
@@ -205,9 +208,50 @@ def _adjoint_pallas_call(
 def _program_reader(state, config: SimulationConfig):
     """Inside a kernel: the periodic stencil read at the cells of the running program."""
     ndim = int(config.dimensionality)
-    block_extents, _ = _adjoint_grid(state, config)
-    spatial_shape = tuple(int(extent) for extent in state.shape[1:])
-    return _stencil_reader(_block_cell_indices(block_extents, ndim, 0), spatial_shape, periodic=True)
+    written_extents, block_extents, _ = _adjoint_grid(state, config)
+    return _stencil_reader(_block_cell_indices(block_extents, ndim, 0), written_extents, periodic=True)
+
+
+def _sharded_adjoint_call(build, arrays, scalars, input_halos, num_outputs: int, config: SimulationConfig):
+    """
+    Run the kernel build ``build(*arrays, *scalars)`` through
+    ``_pallas_call_sharded``: on one device directly, on a device mesh on every
+    shard, each state-shaped input with its own halo (``input_halos``, per
+    input a per-axis tuple: the reach of the kernel's reads of that input).
+
+    Args:
+        build: The kernel build on (possibly halo-padded) local arrays.
+        arrays: The state-shaped inputs.
+        scalars: The scalar inputs (replicated).
+        input_halos: The halo of every state-shaped input.
+        num_outputs: The number of state-shaped outputs.
+        config: The simulation configuration.
+
+    Returns:
+        The output (a tuple for more than one).
+    """
+    ndim = int(config.dimensionality)
+    halo = tuple(max(input_halo[axis] for input_halo in input_halos) for axis in range(ndim))
+    block_shape = _as_3tuple_block_shape(
+        config.backend_config.pallas_block_shape,
+        ndim,
+        spatial_shape=arrays[0].shape[1:],
+    )
+    return _pallas_call_sharded(
+        build,
+        state_inputs=tuple(arrays),
+        other_args=tuple(scalars),
+        halo=halo,
+        block_shape=block_shape[:ndim],
+        num_state_outputs=num_outputs,
+        input_halos=tuple(input_halos),
+        local_output=True,
+    )
+
+
+def _axis_halo(reach: int, axis: int, ndim: int):
+    """A halo of ``reach`` cells along ``axis`` and none along the other axes."""
+    return tuple(reach if other == axis else 0 for other in range(ndim))
 
 
 def _write_rows(out_ref, first_row, values):
@@ -266,91 +310,105 @@ def _cell_adjoint_pallas(
         _interface_frame_indices(axis, config, registered_variables) for axis in range(1, ndim + 1)
     ]
 
-    def kernel(*refs):
-        refs = list(refs)
-        stage_ref = refs.pop(0)
-        base_ref = refs.pop(0) if has_base else stage_ref
-        mask_ref = refs.pop(0) if has_mask else None
-        cotangent_ref = refs.pop(0)
-        scalar_values = [refs.pop(0)[()] for _ in scalars]
-        rows_ref, base_cotangent_ref = refs
-        time_step, cleaning_speed, damping_factor, gamma, density_floor, pressure_floor = scalar_values[:6]
-        barotropic_law = _kernel_barotropic_law(tuple(scalar_values[6:]), config)
-        load = _program_reader(stage_state, config)
+    def build(*arguments):
+        """The kernel on one (possibly halo-padded) shard."""
+        local_stage = arguments[0]
 
-        def interface_flux(left_values, right_values, frame_indices, riemann_solver):
-            return _kernel_interface_flux(
-                left_values,
-                right_values,
-                frame_indices,
-                riemann_solver,
-                gamma,
-                cleaning_speed,
-                barotropic_law,
+        def kernel(*refs):
+            refs = list(refs)
+            stage_ref = refs.pop(0)
+            base_ref = refs.pop(0) if has_base else stage_ref
+            mask_ref = refs.pop(0) if has_mask else None
+            cotangent_ref = refs.pop(0)
+            scalar_values = [refs.pop(0)[()] for _ in scalars]
+            rows_ref, base_cotangent_ref = refs
+            time_step, cleaning_speed, damping_factor, gamma, density_floor, pressure_floor = scalar_values[:6]
+            barotropic_law = _kernel_barotropic_law(tuple(scalar_values[6:]), config)
+            load = _program_reader(local_stage, config)
+
+            def interface_flux(left_values, right_values, frame_indices, riemann_solver):
+                return _kernel_interface_flux(
+                    left_values,
+                    right_values,
+                    frame_indices,
+                    riemann_solver,
+                    gamma,
+                    cleaning_speed,
+                    barotropic_law,
+                    config,
+                    registered_variables,
+                )
+
+            # The forward values: the flux difference exactly as the forward kernel forms it. A vjp is not needed for
+            # it: the face values die once the difference is formed, which keeps the kernel at the forward's registers.
+            flux_difference, _ = _stage_flux_difference(
+                load,
+                stage_ref,
+                mask_ref,
+                reconstruction,
+                interface_flux,
+                frame_indices_per_axis,
                 config,
-                registered_variables,
+                num_vars,
             )
+            base_primitive = [load(base_ref, variable, 0, 0) for variable in range(num_vars)]
+            cotangent = [load(cotangent_ref, variable, 0, 0) for variable in range(num_vars)]
+            zero_tile = jnp.zeros_like(cotangent[0])
 
-        # The forward values: the flux difference exactly as the forward kernel forms it. A vjp is not needed for
-        # it: the face values die once the difference is formed, which keeps the kernel at the forward's registers.
-        flux_difference, _ = _stage_flux_difference(
-            load,
-            stage_ref,
-            mask_ref,
-            reconstruction,
-            interface_flux,
-            frame_indices_per_axis,
+            def pointwise_tail(flux_difference, base_primitive, time_step_tile, damping_tile):
+                """The stage after the flux difference: update, psi damping, conversion (as the forward kernel)."""
+                base_conserved = _conserved_components_from_primitive(base_primitive, gamma, config, registered_variables)
+                conserved = [
+                    base_conserved[variable] - time_step_tile * (flux_difference[variable] / config.grid_spacing)
+                    for variable in range(num_vars)
+                ]
+                if config.mhd:
+                    psi_index = registered_variables.magnetic_psi_index
+                    conserved[psi_index] = conserved[psi_index] * damping_tile
+                return _primitive_components_from_conserved(
+                    conserved,
+                    gamma,
+                    density_floor,
+                    pressure_floor,
+                    config,
+                    registered_variables,
+                )
+
+            # The scalars enter as tiles, so that their cotangents are per-cell parts (summed outside).
+            _, tail_vjp = jax.vjp(
+                pointwise_tail,
+                flux_difference,
+                base_primitive,
+                zero_tile + time_step,
+                zero_tile + damping_factor,
+            )
+            flux_difference_bar, base_bar, time_step_bar, damping_bar = tail_vjp(cotangent)
+            _write_rows(rows_ref, 0, list(flux_difference_bar) + [time_step_bar, damping_bar])
+            _write_rows(base_cotangent_ref, 0, base_bar)
+
+        return _adjoint_pallas_call(
+            kernel,
+            list(arguments),
+            len(scalars),
+            (num_vars + 2, num_vars),
+            local_stage,
             config,
-            num_vars,
+            name,
         )
-        base_primitive = [load(base_ref, variable, 0, 0) for variable in range(num_vars)]
-        cotangent = [load(cotangent_ref, variable, 0, 0) for variable in range(num_vars)]
-        zero_tile = jnp.zeros_like(cotangent[0])
 
-        def pointwise_tail(flux_difference, base_primitive, time_step_tile, damping_tile):
-            """The stage after the flux difference: update, psi damping, conversion (as the forward kernel)."""
-            base_conserved = _conserved_components_from_primitive(base_primitive, gamma, config, registered_variables)
-            conserved = [
-                base_conserved[variable] - time_step_tile * (flux_difference[variable] / config.grid_spacing)
-                for variable in range(num_vars)
-            ]
-            if config.mhd:
-                psi_index = registered_variables.magnetic_psi_index
-                conserved[psi_index] = conserved[psi_index] * damping_tile
-            return _primitive_components_from_conserved(
-                conserved,
-                gamma,
-                density_floor,
-                pressure_floor,
-                config,
-                registered_variables,
-            )
-
-        # The scalars enter as tiles, so that their cotangents are per-cell parts (summed outside).
-        _, tail_vjp = jax.vjp(
-            pointwise_tail,
-            flux_difference,
-            base_primitive,
-            zero_tile + time_step,
-            zero_tile + damping_factor,
-        )
-        flux_difference_bar, base_bar, time_step_bar, damping_bar = tail_vjp(cotangent)
-        _write_rows(rows_ref, 0, list(flux_difference_bar) + [time_step_bar, damping_bar])
-        _write_rows(base_cotangent_ref, 0, base_bar)
-
-    inputs = [stage_state] + ([base_state] if has_base else []) + ([correction_mask] if has_mask else [])
-    inputs += [output_cotangent, *scalars]
+    array_inputs = [stage_state] + ([base_state] if has_base else []) + ([correction_mask] if has_mask else [])
+    array_inputs.append(output_cotangent)
     base_name = "base_state" if has_base else "own_base"
     name = f"fv_stage_adjoint_cells_{base_name}_reconstruction_{reconstruction}" + ("_corrected" if has_mask else "")
-    return _adjoint_pallas_call(
-        kernel,
-        inputs,
-        len(scalars),
-        (num_vars + 2, num_vars),
-        stage_state,
-        config,
-        name,
+    # The stage state is read across the faces of every axis, the mask at the neighbours, the rest at the cell.
+    stencil_reach = 1 if reconstruction == DONOR_CELL else 2
+    input_halos = (
+        [(stencil_reach,) * ndim]
+        + ([(0,) * ndim] if has_base else [])
+        + ([(1,) * ndim] if has_mask else [])
+        + [(0,) * ndim]
     )
+    return _sharded_adjoint_call(build, array_inputs, scalars, input_halos, 2, config)
 
 
 # -------------------------------------------------------------
@@ -397,102 +455,113 @@ def _face_adjoint_pallas(
         the donor-cell states, i.e. of the cells k and k + 1), and of ``c_h``.
     """
     num_vars = int(stage_state.shape[0])
+    ndim = int(config.dimensionality)
     has_mask = correction_mask is not None
     frame_indices = _interface_frame_indices(axis + 1, config, registered_variables)
     limiter = config.solver_config.limiter
 
-    def kernel(*refs):
-        refs = list(refs)
-        stage_ref = refs.pop(0)
-        rows_ref = refs.pop(0)
-        mask_ref = refs.pop(0) if has_mask else None
-        scalar_values = [refs.pop(0)[()] for _ in scalars]
-        (out_ref,) = refs
-        _, cleaning_speed, _, gamma = scalar_values[:4]
-        barotropic_law = _kernel_barotropic_law(tuple(scalar_values[6:]), config)
-        load = _program_reader(stage_state, config)
+    def build(*arguments):
+        """The kernel on one (possibly halo-padded) shard."""
+        local_stage = arguments[0]
 
-        offsets = (0, 1) if reconstruction == DONOR_CELL else (-1, 0, 1, 2)
-        cells = {
-            offset: [load(stage_ref, variable, axis, offset) for variable in range(num_vars)] for offset in offsets
-        }
-        # The face flux enters D_k with + and D_{k+1} with -.
-        flux_cotangent = [
-            load(rows_ref, variable, axis, 0) - load(rows_ref, variable, axis, 1) for variable in range(num_vars)
-        ]
-        if reconstruction == DONOR_CELL:
-            left_state, right_state = cells[0], cells[1]
-        else:
-            # The left state is the right-face value of cell k, the right state the left-face value of cell k + 1.
-            left_state = [
-                _limited_slopes(cells[-1][variable], cells[0][variable], cells[1][variable], limiter)[0]
-                for variable in range(num_vars)
+        def kernel(*refs):
+            refs = list(refs)
+            stage_ref = refs.pop(0)
+            rows_ref = refs.pop(0)
+            mask_ref = refs.pop(0) if has_mask else None
+            scalar_values = [refs.pop(0)[()] for _ in scalars]
+            (out_ref,) = refs
+            _, cleaning_speed, _, gamma = scalar_values[:4]
+            barotropic_law = _kernel_barotropic_law(tuple(scalar_values[6:]), config)
+            load = _program_reader(local_stage, config)
+
+            offsets = (0, 1) if reconstruction == DONOR_CELL else (-1, 0, 1, 2)
+            cells = {
+                offset: [load(stage_ref, variable, axis, offset) for variable in range(num_vars)] for offset in offsets
+            }
+            # The face flux enters D_k with + and D_{k+1} with -.
+            flux_cotangent = [
+                load(rows_ref, variable, axis, 0) - load(rows_ref, variable, axis, 1) for variable in range(num_vars)
             ]
-            right_state = [
-                _limited_slopes(cells[0][variable], cells[1][variable], cells[2][variable], limiter)[1]
-                for variable in range(num_vars)
-            ]
-        speed_tile = jnp.zeros_like(cells[0][0]) + cleaning_speed
+            if reconstruction == DONOR_CELL:
+                left_state, right_state = cells[0], cells[1]
+            else:
+                # The left state is the right-face value of cell k, the right state the left-face value of cell k + 1.
+                left_state = [
+                    _limited_slopes(cells[-1][variable], cells[0][variable], cells[1][variable], limiter)[0]
+                    for variable in range(num_vars)
+                ]
+                right_state = [
+                    _limited_slopes(cells[0][variable], cells[1][variable], cells[2][variable], limiter)[1]
+                    for variable in range(num_vars)
+                ]
+            speed_tile = jnp.zeros_like(cells[0][0]) + cleaning_speed
 
-        def face_flux(left_values, right_values, speed, riemann_solver):
-            return _kernel_interface_flux(
-                left_values,
-                right_values,
-                frame_indices,
-                riemann_solver,
-                gamma,
-                speed,
-                barotropic_law,
-                config,
-                registered_variables,
-            )
+            def face_flux(left_values, right_values, speed, riemann_solver):
+                return _kernel_interface_flux(
+                    left_values,
+                    right_values,
+                    frame_indices,
+                    riemann_solver,
+                    gamma,
+                    speed,
+                    barotropic_law,
+                    config,
+                    registered_variables,
+                )
 
-        _, flux_vjp = jax.vjp(
-            partial(face_flux, riemann_solver=config.solver_config.riemann_solver),
-            left_state,
-            right_state,
-            speed_tile,
-        )
-        left_bar, right_bar, speed_bar = flux_vjp(flux_cotangent)
-        left_bar, right_bar = list(left_bar), list(right_bar)
-
-        if has_mask:
-            # A face bordering a flagged cell takes the LLF flux of the donor-cell states.
-            corrected = (load(mask_ref, 0, axis, 0) > 0.5) | (load(mask_ref, 0, axis, 1) > 0.5)
-            _, first_order_vjp = jax.vjp(
-                partial(face_flux, riemann_solver=LAX_FRIEDRICHS),
-                cells[0],
-                cells[1],
+            _, flux_vjp = jax.vjp(
+                partial(face_flux, riemann_solver=config.solver_config.riemann_solver),
+                left_state,
+                right_state,
                 speed_tile,
             )
-            first_left_bar, first_right_bar, first_speed_bar = first_order_vjp(flux_cotangent)
-            left_bar = [jnp.where(corrected, first, high) for first, high in zip(first_left_bar, left_bar)]
-            right_bar = [jnp.where(corrected, first, high) for first, high in zip(first_right_bar, right_bar)]
-            speed_bar = jnp.where(corrected, first_speed_bar, speed_bar)
+            left_bar, right_bar, speed_bar = flux_vjp(flux_cotangent)
+            left_bar, right_bar = list(left_bar), list(right_bar)
 
-        values = left_bar + right_bar + [speed_bar]
-        if guard_inactive_faces:
-            # Outside the interior of the ghost-cell layout the vjp of a face between two cells the stage does not
-            # write is not needed (its flux cotangent is zero), and the extended cells may hold states whose
-            # derivatives are not finite.
-            active = flux_cotangent[0] != 0.0
-            for value in flux_cotangent[1:]:
-                active = active | (value != 0.0)
-            values = [jnp.where(active, value, jnp.zeros_like(value)) for value in values]
-        _write_rows(out_ref, 0, values)
+            if has_mask:
+                # A face bordering a flagged cell takes the LLF flux of the donor-cell states.
+                corrected = (load(mask_ref, 0, axis, 0) > 0.5) | (load(mask_ref, 0, axis, 1) > 0.5)
+                _, first_order_vjp = jax.vjp(
+                    partial(face_flux, riemann_solver=LAX_FRIEDRICHS),
+                    cells[0],
+                    cells[1],
+                    speed_tile,
+                )
+                first_left_bar, first_right_bar, first_speed_bar = first_order_vjp(flux_cotangent)
+                left_bar = [jnp.where(corrected, first, high) for first, high in zip(first_left_bar, left_bar)]
+                right_bar = [jnp.where(corrected, first, high) for first, high in zip(first_right_bar, right_bar)]
+                speed_bar = jnp.where(corrected, first_speed_bar, speed_bar)
 
-    inputs = [stage_state, cell_rows] + ([correction_mask] if has_mask else []) + list(scalars)
+            values = left_bar + right_bar + [speed_bar]
+            if guard_inactive_faces:
+                # Outside the interior of the ghost-cell layout the vjp of a face between two cells the stage does not
+                # write is not needed (its flux cotangent is zero), and the extended cells may hold states whose
+                # derivatives are not finite.
+                active = flux_cotangent[0] != 0.0
+                for value in flux_cotangent[1:]:
+                    active = active | (value != 0.0)
+                values = [jnp.where(active, value, jnp.zeros_like(value)) for value in values]
+            _write_rows(out_ref, 0, values)
+
+        (face_rows,) = _adjoint_pallas_call(
+            kernel,
+            list(arguments),
+            len(scalars),
+            (2 * num_vars + 1,),
+            local_stage,
+            config,
+            name,
+        )
+        return face_rows
+
+    array_inputs = [stage_state, cell_rows] + ([correction_mask] if has_mask else [])
     name = f"fv_stage_adjoint_faces_axis_{axis}_reconstruction_{reconstruction}" + ("_corrected" if has_mask else "")
-    (face_rows,) = _adjoint_pallas_call(
-        kernel,
-        inputs,
-        len(scalars),
-        (2 * num_vars + 1,),
-        stage_state,
-        config,
-        name,
-    )
-    return face_rows
+    # A face reads the cells k - 1 ... k + 2 (donor cell: k, k + 1) and the cell rows and the mask at k, k + 1.
+    stencil_reach = 1 if reconstruction == DONOR_CELL else 2
+    input_halos = [_axis_halo(stencil_reach, axis, ndim), _axis_halo(1, axis, ndim)]
+    input_halos += [_axis_halo(1, axis, ndim)] if has_mask else []
+    return _sharded_adjoint_call(build, array_inputs, scalars, input_halos, 1, config)
 
 
 # -------------------------------------------------------------
@@ -538,88 +607,101 @@ def _gather_adjoint_pallas(
         The cotangent of the stage state with the axis added.
     """
     num_vars = int(stage_state.shape[0])
+    ndim = int(config.dimensionality)
     has_mask = correction_mask is not None and reconstruction != DONOR_CELL
     has_accumulator = accumulator is not None
     limiter = config.solver_config.limiter
 
-    def kernel(*refs):
-        refs = list(refs)
-        stage_ref = refs.pop(0)
-        face_ref = refs.pop(0)
-        mask_ref = refs.pop(0) if has_mask else None
-        accumulator_ref = refs.pop(0) if has_accumulator else None
-        (out_ref,) = refs
-        load = _program_reader(stage_state, config)
+    def build(*arguments):
+        """The kernel on one (possibly halo-padded) shard."""
+        local_stage = arguments[0]
 
-        total = [None] * num_vars
-        if has_accumulator:
-            total = [load(accumulator_ref, variable, axis, 0) for variable in range(num_vars)]
+        def kernel(*refs):
+            refs = list(refs)
+            stage_ref = refs.pop(0)
+            face_ref = refs.pop(0)
+            mask_ref = refs.pop(0) if has_mask else None
+            accumulator_ref = refs.pop(0) if has_accumulator else None
+            (out_ref,) = refs
+            load = _program_reader(local_stage, config)
 
-        def add(variable, value):
-            total[variable] = value if total[variable] is None else total[variable] + value
+            total = [None] * num_vars
+            if has_accumulator:
+                total = [load(accumulator_ref, variable, axis, 0) for variable in range(num_vars)]
 
-        if reconstruction == DONOR_CELL:
-            for variable in range(num_vars):
-                add(variable, load(face_ref, variable, axis, 0) + load(face_ref, num_vars + variable, axis, -1))
-            _write_rows(out_ref, 0, total)
-            return
+            def add(variable, value):
+                total[variable] = value if total[variable] is None else total[variable] + value
 
-        if has_mask:
-            flagged = {offset: load(mask_ref, 0, axis, offset) > 0.5 for offset in range(-2, 3)}
-            # The face k + 1/2 (relative index k) is corrected if a cell next to it is flagged.
-            corrected = {face: flagged[face] | flagged[face + 1] for face in range(-2, 2)}
+            if reconstruction == DONOR_CELL:
+                for variable in range(num_vars):
+                    add(variable, load(face_ref, variable, axis, 0) + load(face_ref, num_vars + variable, axis, -1))
+                _write_rows(out_ref, 0, total)
+                return
 
-        def slope_vjp(cell_minus, cell, cell_plus, right_face_bar, left_face_bar):
-            """The cotangents of the three cells of one reconstruction for those of its two face values."""
-            _, reconstruction_vjp = jax.vjp(
-                lambda minus, center, plus: _limited_slopes(minus, center, plus, limiter),
-                cell_minus,
-                cell,
-                cell_plus,
-            )
-            return reconstruction_vjp((right_face_bar, left_face_bar))
+            if has_mask:
+                flagged = {offset: load(mask_ref, 0, axis, offset) > 0.5 for offset in range(-2, 3)}
+                # The face k + 1/2 (relative index k) is corrected if a cell next to it is flagged.
+                corrected = {face: flagged[face] | flagged[face + 1] for face in range(-2, 2)}
 
-        for variable in range(num_vars):
-            cells = {offset: load(stage_ref, variable, axis, offset) for offset in range(-2, 3)}
-            for center in (-1, 0, 1):
-                right_face_bar = load(face_ref, variable, axis, center)
-                left_face_bar = load(face_ref, num_vars + variable, axis, center - 1)
-                if has_mask:
-                    zero = jnp.zeros_like(right_face_bar)
-                    if center == 0:
-                        # The donor-cell states of corrected faces are the cell itself.
-                        add(variable, jnp.where(corrected[0], right_face_bar, zero))
-                        add(variable, jnp.where(corrected[-1], left_face_bar, zero))
-                    right_face_bar = jnp.where(corrected[center], zero, right_face_bar)
-                    left_face_bar = jnp.where(corrected[center - 1], zero, left_face_bar)
-                minus_bar, center_bar, plus_bar = slope_vjp(
-                    cells[center - 1],
-                    cells[center],
-                    cells[center + 1],
-                    right_face_bar,
-                    left_face_bar,
+            def slope_vjp(cell_minus, cell, cell_plus, right_face_bar, left_face_bar):
+                """The cotangents of the three cells of one reconstruction for those of its two face values."""
+                _, reconstruction_vjp = jax.vjp(
+                    lambda minus, center, plus: _limited_slopes(minus, center, plus, limiter),
+                    cell_minus,
+                    cell,
+                    cell_plus,
                 )
-                # The cell j is the right neighbour of j - 1, the centre of j and the left neighbour of j + 1.
-                add(variable, {-1: plus_bar, 0: center_bar, 1: minus_bar}[center])
-        _write_rows(out_ref, 0, total)
+                return reconstruction_vjp((right_face_bar, left_face_bar))
 
-    inputs = [stage_state, face_rows] + ([correction_mask] if has_mask else [])
+            for variable in range(num_vars):
+                cells = {offset: load(stage_ref, variable, axis, offset) for offset in range(-2, 3)}
+                for center in (-1, 0, 1):
+                    right_face_bar = load(face_ref, variable, axis, center)
+                    left_face_bar = load(face_ref, num_vars + variable, axis, center - 1)
+                    if has_mask:
+                        zero = jnp.zeros_like(right_face_bar)
+                        if center == 0:
+                            # The donor-cell states of corrected faces are the cell itself.
+                            add(variable, jnp.where(corrected[0], right_face_bar, zero))
+                            add(variable, jnp.where(corrected[-1], left_face_bar, zero))
+                        right_face_bar = jnp.where(corrected[center], zero, right_face_bar)
+                        left_face_bar = jnp.where(corrected[center - 1], zero, left_face_bar)
+                    minus_bar, center_bar, plus_bar = slope_vjp(
+                        cells[center - 1],
+                        cells[center],
+                        cells[center + 1],
+                        right_face_bar,
+                        left_face_bar,
+                    )
+                    # The cell j is the right neighbour of j - 1, the centre of j and the left neighbour of j + 1.
+                    add(variable, {-1: plus_bar, 0: center_bar, 1: minus_bar}[center])
+            _write_rows(out_ref, 0, total)
+
+        (result,) = _adjoint_pallas_call(
+            kernel,
+            list(arguments),
+            0,
+            (num_vars,),
+            local_stage,
+            config,
+            name,
+            aliases,
+        )
+        return result
+
+    array_inputs = [stage_state, face_rows] + ([correction_mask] if has_mask else [])
     aliases = None
     if has_accumulator:
-        aliases = {len(inputs): 0}
-        inputs.append(accumulator)
+        aliases = {len(array_inputs): 0}
+        array_inputs.append(accumulator)
     name = f"fv_stage_adjoint_gather_axis_{axis}_reconstruction_{reconstruction}" + ("_corrected" if has_mask else "")
-    (result,) = _adjoint_pallas_call(
-        kernel,
-        inputs,
-        0,
-        (num_vars,),
-        stage_state,
-        config,
-        name,
-        aliases,
-    )
-    return result
+    # A cell reads the cells j - 2 ... j + 2 and the faces j - 2 ... j + 1 (donor cell: j - 1, j), the mask at
+    # j - 2 ... j + 2, and its own accumulated cotangent.
+    face_reach = 1 if reconstruction == DONOR_CELL else 2
+    input_halos = [_axis_halo(face_reach, axis, ndim), _axis_halo(face_reach, axis, ndim)]
+    input_halos += [_axis_halo(2, axis, ndim)] if has_mask else []
+    input_halos += [(0,) * ndim] if has_accumulator else []
+    return _sharded_adjoint_call(build, array_inputs, (), input_halos, 1, config)
 
 
 # -------------------------------------------------------------

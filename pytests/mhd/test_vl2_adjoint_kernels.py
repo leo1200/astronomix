@@ -13,6 +13,7 @@ The derivative of the native stage is the definition, so the checks compare with
   latter differentiates the Pallas stages through the native tangent), including a state on which the
   first-order flux correction acts and a state with open boundaries;
 * the gradient of an adaptive run with the adjoint kernels for three checkpoint counts;
+* the adjoint kernels on a mesh of four devices (x split) against one device;
 * what the selection predicate refuses.
 
     JAX_PLATFORMS=cpu python -m pytest -m "" pytests/mhd/test_vl2_adjoint_kernels.py
@@ -27,6 +28,7 @@ import pytest
 # jax
 import jax
 import jax.numpy as jnp
+from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
 # astronomix constants
 from astronomix.option_classes.simulation_config import (
@@ -60,6 +62,7 @@ from astronomix.option_classes.simulation_config import (
 from astronomix.option_classes.simulation_params import SimulationParams
 
 # astronomix functions
+from astronomix._pallas_helpers import pallas_mesh_context
 from astronomix._finite_volume._stage import _native_stage_from_primitive_base
 from astronomix._finite_volume._stage_adjoint_pallas import _fv_stage_vjp_pallas
 from astronomix._finite_volume._stage_pallas import (
@@ -83,6 +86,7 @@ PARAMS = SimulationParams(
 #: The stage cases: (dimensionality, mhd, Riemann solver, equation of state or None, boundary, cells, ties).
 STAGE_CASES = {
     "mhd_3d_hlld": (3, True, HLLD, None, PERIODIC_BOUNDARY, 8, False),
+    "mhd_3d_hlld_16": (3, True, HLLD, None, PERIODIC_BOUNDARY, 16, False),
     "mhd_2d_hlld_ties": (2, True, HLLD, None, PERIODIC_BOUNDARY, 16, True),
     "mhd_2d_hll": (2, True, HLL, None, PERIODIC_BOUNDARY, 16, False),
     "hydro_2d_hllc": (2, False, HLLC, None, PERIODIC_BOUNDARY, 16, False),
@@ -264,7 +268,7 @@ def _stage_cotangents(case, interpret, precision):
 
 @pytest.mark.slow
 @BOTH_PATHS
-@pytest.mark.parametrize("case", list(STAGE_CASES))
+@pytest.mark.parametrize("case", [case for case in STAGE_CASES if case != "mhd_3d_hlld_16"])
 def test_adjoint_kernels_equal_the_vjp_of_the_native_stage(case, interpret):
     """The stage cotangents of the adjoint kernels against the VJP of the native stage, in float64."""
     with jax.enable_x64(True):
@@ -290,7 +294,7 @@ def test_adjoint_kernels_equal_the_vjp_of_the_native_stage(case, interpret):
 
 @pytest.mark.slow
 @pytest.mark.gpu
-@pytest.mark.parametrize("case", list(STAGE_CASES))
+@pytest.mark.parametrize("case", [case for case in STAGE_CASES if case != "mhd_3d_hlld_16"])
 def test_compiled_adjoint_kernels_in_single_precision(case):
     """The compiled adjoint kernels in float32 against the native VJP, to the single-precision bound."""
     for label, with_base, kernels, expected in _stage_cotangents(case, False, "single"):
@@ -300,6 +304,59 @@ def test_compiled_adjoint_kernels_in_single_precision(case):
             assert got.dtype == jnp.float32
             assert np.all(np.isfinite(np.asarray(got)))
             assert _fraction_above(got, want, STAGE_TOLERANCE["single"]) <= STAGE_OUTLIERS["single"]
+
+
+@pytest.fixture
+def without_shardy():
+    """The GSPMD partitioner for the duration of a test (the mesh wrapper of the kernels needs it)."""
+    previous = jax.config.jax_use_shardy_partitioner
+    jax.config.update("jax_use_shardy_partitioner", False)
+    yield
+    jax.config.update("jax_use_shardy_partitioner", previous)
+
+
+@pytest.mark.slow
+@pytest.mark.devices(4)
+def test_sharded_adjoint_kernels_equal_one_device(without_shardy):
+    """
+    The adjoint kernels on a mesh of four devices (x split; every kernel exchanges its own halos) against one
+    device, in float64 through the interpreter: 3D GLM MHD (HLLD), piecewise linear, with a base state and a
+    correction mask.
+    """
+    with jax.enable_x64(True):
+        config, registered_variables, state = _stage_setup("mhd_3d_hlld_16", True, jnp.float64)
+        rng = np.random.default_rng(5)
+        base = (state * (1.0 + 0.05 * rng.normal(size=state.shape))).astype(jnp.float64)
+        mask = jnp.asarray(rng.uniform(size=(1,) + state.shape[1:]) > 0.85, jnp.float64)
+        cotangent = jnp.asarray(rng.normal(size=state.shape), jnp.float64)
+        time_step, speed, damping, gamma = (jnp.asarray(value, jnp.float64) for value in (0.01, 1.3, 0.93, GAMMA))
+
+        def adjoint(stage, base_state, correction_mask, output_cotangent):
+            return _fv_stage_vjp_pallas(
+                stage,
+                base_state,
+                correction_mask,
+                time_step,
+                speed,
+                damping,
+                gamma,
+                output_cotangent,
+                reconstruction=PIECEWISE_LINEAR,
+                config=config,
+                params=PARAMS,
+                registered_variables=registered_variables,
+            )
+
+        expected = jax.jit(adjoint)(state, base, mask, cotangent)
+        mesh = jax.make_mesh((4,), ("x",), axis_types=(AxisType.Auto,), devices=jax.devices()[:4])
+        spec = PartitionSpec(None, "x")
+        sharding = NamedSharding(mesh, spec)
+        with mesh, pallas_mesh_context(mesh, spec):
+            sharded = jax.jit(adjoint)(*(jax.device_put(array, sharding) for array in (state, base, mask, cotangent)))
+        for name, got, want in zip(("stage", "base", "beta dt", "c_h", "damping"), sharded, expected):
+            difference = _relative_difference(got, want)
+            print(f"sharded against one device, {name}: {difference:.2e}")
+            assert difference < STAGE_TOLERANCE["double"]
 
 
 # -------------------------------------------------------------
