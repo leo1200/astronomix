@@ -31,6 +31,13 @@ interface frame of ``_interface_frame.py``, the component helpers of
 barotropic gas (isothermal, polytropic) takes the parameters of its law as
 three more scalar inputs, from which the kernel builds the same
 ``BarotropicLaw`` as the native stage.
+
+A derivative of the stage takes the tangent of the native stage
+(``_native_stage_from_primitive_base``), except the reverse mode with
+``BackendConfig.pallas_adjoint``: there the stage is a ``jax.custom_vjp`` whose
+reverse rule is the adjoint kernels of ``_stage_adjoint_pallas.py``
+(``_fv_stage_adjoint_kernels_selected``). The pieces of the kernel body that
+those kernels share are the kernel building blocks below.
 """
 
 # jax
@@ -39,6 +46,7 @@ import jax.numpy as jnp
 
 # astronomix constants
 from astronomix.option_classes.simulation_config import (
+    BACKWARDS,
     CARTESIAN,
     CONSTRAINED_TRANSPORT,
     DONOR_CELL,
@@ -152,6 +160,245 @@ def _fv_stage_pallas_supported(state, config: SimulationConfig) -> bool:
 # -------------------------------------------------------------
 
 # -------------------------------------------------------------
+# ================= ↓ Kernel building blocks ↓ ================
+# -------------------------------------------------------------
+
+# The pieces of the fused stage kernel that its adjoint kernels
+# (``_stage_adjoint_pallas.py``) use as well: the cell indices of a program,
+# the stencil reads, the flux of a face and the flux difference of a cell.
+# They are called inside a kernel body, on register tiles.
+
+
+def _block_cell_indices(block_extents, ndim: int, cell_offset: int):
+    """
+    The indices of the cells of the running program along every axis, each
+    broadcastable to the block (``cell_offset``: the first updated cell).
+    """
+    cell_indices = []
+    for axis in range(ndim):
+        shape = [1] * ndim
+        shape[axis] = block_extents[axis]
+        local = jnp.arange(block_extents[axis]).reshape(shape)
+        cell_indices.append(cell_offset + pl.program_id(axis) * block_extents[axis] + local)
+    return cell_indices
+
+
+def _stencil_reader(cell_indices, output_extents, periodic: bool):
+    """
+    The read of a stencil value inside a kernel:
+    ``load(ref, variable_index, axis, offset)`` is the value of
+    ``variable_index`` at the cells of the program shifted by ``offset`` along
+    ``axis``. An input padded by a halo (the shard of a device mesh) holds the
+    program's cells centred in it; ``periodic`` wraps the shifted index.
+
+    Args:
+        cell_indices: The cell indices of the program (``_block_cell_indices``).
+        output_extents: The extents of the cells the kernel writes.
+        periodic: Wrap the shifted index (the periodic-roll layout).
+
+    Returns:
+        The read function.
+    """
+
+    def load(ref, variable_index, axis, offset):
+        """Value of ``variable_index`` at the cell shifted by ``offset`` along ``axis``."""
+        extents = ref.shape[1:]
+        indices = [
+            _shifted_index(index, (extent - cells) // 2)
+            for index, extent, cells in zip(cell_indices, extents, output_extents, strict=True)
+        ]
+        if offset != 0:
+            shifted = indices[axis] + offset
+            if periodic:
+                shifted = shifted % extents[axis]
+            indices[axis] = shifted
+        return ref[(variable_index, *indices)]
+
+    return load
+
+
+def _kernel_barotropic_law(law_values, config: SimulationConfig):
+    """
+    The law of a barotropic gas from the kernel's values of its parameters
+    (isothermal sound speed, polytropic constant and exponent), or ``None`` for
+    the ideal gas (no values).
+    """
+    if not law_values:
+        return None
+    sound_speed, constant, exponent = law_values
+    return _barotropic_law(
+        SimulationParams(
+            isothermal_sound_speed=sound_speed, polytropic_constant=constant, polytropic_exponent=exponent
+        ),
+        config,
+    )
+
+
+def _kernel_interface_flux(
+    left_values,
+    right_values,
+    frame_indices,
+    riemann_solver: int,
+    gamma,
+    cleaning_speed,
+    barotropic_law,
+    config: SimulationConfig,
+    registered_variables: RegisteredVariables,
+):
+    """
+    The flux (indexed like the state) of one face from its two states (lists
+    indexed like the state) in the frame of the face.
+
+    Args:
+        left_values: The values left of the face, indexed like the state.
+        right_values: The values right of the face, indexed like the state.
+        frame_indices: The state indices of the frame of the face's axis.
+        riemann_solver: The Riemann solver.
+        gamma: The adiabatic index.
+        cleaning_speed: The GLM cleaning speed.
+        barotropic_law: ``None`` for the ideal gas, or the law of a barotropic gas.
+        config: The simulation configuration.
+        registered_variables: The registered variables.
+
+    Returns:
+        The flux, a list indexed like the state.
+    """
+    # Velocity components the layout lacks enter the solver as zeros.
+    zero = jnp.zeros_like(left_values[registered_variables.density_index])
+    return _state_components_from_frame(
+        _interface_flux_from_states(
+            tuple(left_values[index] if index is not None else zero for index in frame_indices),
+            tuple(right_values[index] if index is not None else zero for index in frame_indices),
+            gamma,
+            cleaning_speed,
+            riemann_solver,
+            config.mhd,
+            barotropic_law,
+        ),
+        frame_indices,
+        int(registered_variables.num_vars),
+    )
+
+
+def _face_states_of_cell(stencil, reconstruction: int, limiter: int, num_vars: int):
+    """
+    The (left, right) states of the faces i - 1/2 and i + 1/2 of a cell from
+    the stencil of one axis (``stencil[offset]``: the values at the offset, a
+    list indexed like the state).
+
+    Returns:
+        ``(minus_face, plus_face)``, each a pair (left values, right values).
+    """
+    if reconstruction != DONOR_CELL:
+        right_face_values = {}
+        left_face_values = {}
+        for center in (-1, 0, 1):
+            faces = [
+                _limited_slopes(
+                    stencil[center - 1][variable],
+                    stencil[center][variable],
+                    stencil[center + 1][variable],
+                    limiter,
+                )
+                for variable in range(num_vars)
+            ]
+            right_face_values[center], left_face_values[center] = zip(*faces)
+        return (right_face_values[-1], left_face_values[0]), (right_face_values[0], left_face_values[1])
+    return (stencil[-1], stencil[0]), (stencil[0], stencil[1])
+
+
+def _stage_flux_difference(
+    load,
+    stage_ref,
+    mask_ref,
+    reconstruction: int,
+    interface_flux,
+    frame_indices_per_axis,
+    config: SimulationConfig,
+    num_vars: int,
+):
+    """
+    The flux difference ``sum_d (F_{i+1/2} - F_{i-1/2})`` of the program's
+    cells, with the faces around a flagged cell of the correction mask taking
+    donor-cell LLF fluxes.
+
+    Args:
+        load: The stencil read (``_stencil_reader``).
+        stage_ref: The primitive state the fluxes are computed from.
+        mask_ref: The correction mask, or ``None``.
+        reconstruction: ``DONOR_CELL`` or ``PIECEWISE_LINEAR``.
+        interface_flux: ``interface_flux(left_values, right_values,
+            frame_indices, riemann_solver)``, the flux of a face.
+        frame_indices_per_axis: The frame indices of every axis.
+        config: The simulation configuration.
+        num_vars: The number of state variables.
+
+    Returns:
+        The flux difference (a list indexed like the state) and the stencils of
+        the stage state per axis (``stencil[offset]``).
+    """
+    ndim = int(config.dimensionality)
+    stencil_reach = 1 if reconstruction == DONOR_CELL else 2
+    flux_difference = [None] * num_vars
+    stencil_per_axis = []
+    for axis in range(ndim):
+        frame_indices = frame_indices_per_axis[axis]
+        stencil = {
+            offset: [load(stage_ref, variable, axis, offset) for variable in range(num_vars)]
+            for offset in range(-stencil_reach, stencil_reach + 1)
+        }
+        stencil_per_axis.append(stencil)
+
+        # The (left, right) states of the faces at i - 1/2 and i + 1/2.
+        minus_face, plus_face = _face_states_of_cell(
+            stencil, reconstruction, config.solver_config.limiter, num_vars
+        )
+
+        minus_flux = interface_flux(*minus_face, frame_indices, config.solver_config.riemann_solver)
+        plus_flux = interface_flux(*plus_face, frame_indices, config.solver_config.riemann_solver)
+
+        if mask_ref is not None:
+            # The faces bordering a flagged cell take donor-cell LLF fluxes.
+            mask_minus = load(mask_ref, 0, axis, -1)
+            mask_center = load(mask_ref, 0, axis, 0)
+            mask_plus = load(mask_ref, 0, axis, 1)
+            correct_minus = (mask_minus > 0.5) | (mask_center > 0.5)
+            correct_plus = (mask_center > 0.5) | (mask_plus > 0.5)
+            minus_first_order = interface_flux(
+                stencil[-1],
+                stencil[0],
+                frame_indices,
+                LAX_FRIEDRICHS,
+            )
+            plus_first_order = interface_flux(
+                stencil[0],
+                stencil[1],
+                frame_indices,
+                LAX_FRIEDRICHS,
+            )
+            minus_flux = [
+                jnp.where(correct_minus, first_order, high_order)
+                for first_order, high_order in zip(minus_first_order, minus_flux)
+            ]
+            plus_flux = [
+                jnp.where(correct_plus, first_order, high_order)
+                for first_order, high_order in zip(plus_first_order, plus_flux)
+            ]
+
+        for variable in range(num_vars):
+            axis_difference = plus_flux[variable] - minus_flux[variable]
+            if flux_difference[variable] is None:
+                flux_difference[variable] = axis_difference
+            else:
+                flux_difference[variable] = flux_difference[variable] + axis_difference
+    return flux_difference, stencil_per_axis
+
+
+# -------------------------------------------------------------
+# ================= ↑ Kernel building blocks ↑ ================
+# -------------------------------------------------------------
+
+# -------------------------------------------------------------
 # ===================== ↓ Fused stage kernel ↓ ================
 # -------------------------------------------------------------
 
@@ -231,7 +478,6 @@ def _fv_stage_pallas_local(
     frame_indices_per_axis = [
         _interface_frame_indices(axis, config, registered_variables) for axis in range(1, ndim + 1)
     ]
-    stencil_reach = 1 if reconstruction == DONOR_CELL else 2
     has_base = base_primitive_state is not None
     has_mask = correction_mask is not None
     mhd = config.mhd
@@ -303,40 +549,14 @@ def _fv_stage_pallas_local(
         minimum_density = density_floor_ref[()]
         minimum_pressure = pressure_floor_ref[()]
         # The law of a barotropic gas from the kernel's values of its parameters (``None`` for the ideal gas).
-        barotropic_law = None
-        if law_parameter_refs:
-            sound_speed, constant, exponent = (ref[()] for ref in law_parameter_refs)
-            barotropic_law = _barotropic_law(
-                SimulationParams(
-                    isothermal_sound_speed=sound_speed, polytropic_constant=constant, polytropic_exponent=exponent
-                ),
-                config,
-            )
+        barotropic_law = _kernel_barotropic_law(tuple(ref[()] for ref in law_parameter_refs), config)
 
         # --------------- ↑ Ref unpacking ↑ ----------------
 
         # --------------- ↓ Cell indices ↓ ----------------
 
-        cell_indices = []
-        for axis in range(ndim):
-            shape = [1] * ndim
-            shape[axis] = block_extents[axis]
-            local = jnp.arange(block_extents[axis]).reshape(shape)
-            cell_indices.append(cell_offset + pl.program_id(axis) * block_extents[axis] + local)
-
-        def load(ref, variable_index, axis, offset):
-            """Value of ``variable_index`` at the cell shifted by ``offset`` along ``axis``."""
-            extents = ref.shape[1:]
-            indices = [
-                _shifted_index(index, (extent - cells) // 2)
-                for index, extent, cells in zip(cell_indices, extents, output_extents, strict=True)
-            ]
-            if offset != 0:
-                shifted = indices[axis] + offset
-                if not ghost_cells:
-                    shifted = shifted % extents[axis]
-                indices[axis] = shifted
-            return ref[(variable_index, *indices)]
+        cell_indices = _block_cell_indices(block_extents, ndim, cell_offset)
+        load = _stencil_reader(cell_indices, output_extents, periodic=not ghost_cells)
 
         def store(ref, variable_index, value):
             """Write ``value`` of ``variable_index`` to the block's cells."""
@@ -351,90 +571,28 @@ def _fv_stage_pallas_local(
 
         def interface_flux(left_values, right_values, frame_indices, riemann_solver):
             """The flux (indexed like the state) of one face from its two states."""
-            # Velocity components the layout lacks enter the solver as zeros.
-            zero = jnp.zeros_like(left_values[registered_variables.density_index])
-            return _state_components_from_frame(
-                _interface_flux_from_states(
-                    tuple(left_values[index] if index is not None else zero for index in frame_indices),
-                    tuple(right_values[index] if index is not None else zero for index in frame_indices),
-                    gamma_value,
-                    cleaning_speed_value,
-                    riemann_solver,
-                    mhd,
-                    barotropic_law,
-                ),
+            return _kernel_interface_flux(
+                left_values,
+                right_values,
                 frame_indices,
-                num_vars,
+                riemann_solver,
+                gamma_value,
+                cleaning_speed_value,
+                barotropic_law,
+                config,
+                registered_variables,
             )
 
-        flux_difference = [None] * num_vars
-        stencil_per_axis = []
-        for axis in range(ndim):
-            frame_indices = frame_indices_per_axis[axis]
-            stencil = {
-                offset: [load(stage_ref, variable, axis, offset) for variable in range(num_vars)]
-                for offset in range(-stencil_reach, stencil_reach + 1)
-            }
-            stencil_per_axis.append(stencil)
-
-            # The (left, right) states of the faces at i - 1/2 and i + 1/2.
-            if reconstruction != DONOR_CELL:
-                right_face_values = {}
-                left_face_values = {}
-                for center in (-1, 0, 1):
-                    faces = [
-                        _limited_slopes(
-                            stencil[center - 1][variable],
-                            stencil[center][variable],
-                            stencil[center + 1][variable],
-                            config.solver_config.limiter,
-                        )
-                        for variable in range(num_vars)
-                    ]
-                    right_face_values[center], left_face_values[center] = zip(*faces)
-                minus_face = (right_face_values[-1], left_face_values[0])
-                plus_face = (right_face_values[0], left_face_values[1])
-            else:
-                minus_face = (stencil[-1], stencil[0])
-                plus_face = (stencil[0], stencil[1])
-
-            minus_flux = interface_flux(*minus_face, frame_indices, config.solver_config.riemann_solver)
-            plus_flux = interface_flux(*plus_face, frame_indices, config.solver_config.riemann_solver)
-
-            if has_mask:
-                # The faces bordering a flagged cell take donor-cell LLF fluxes.
-                mask_minus = load(mask_ref, 0, axis, -1)
-                mask_center = load(mask_ref, 0, axis, 0)
-                mask_plus = load(mask_ref, 0, axis, 1)
-                correct_minus = (mask_minus > 0.5) | (mask_center > 0.5)
-                correct_plus = (mask_center > 0.5) | (mask_plus > 0.5)
-                minus_first_order = interface_flux(
-                    stencil[-1],
-                    stencil[0],
-                    frame_indices,
-                    LAX_FRIEDRICHS,
-                )
-                plus_first_order = interface_flux(
-                    stencil[0],
-                    stencil[1],
-                    frame_indices,
-                    LAX_FRIEDRICHS,
-                )
-                minus_flux = [
-                    jnp.where(correct_minus, first_order, high_order)
-                    for first_order, high_order in zip(minus_first_order, minus_flux)
-                ]
-                plus_flux = [
-                    jnp.where(correct_plus, first_order, high_order)
-                    for first_order, high_order in zip(plus_first_order, plus_flux)
-                ]
-
-            for variable in range(num_vars):
-                axis_difference = plus_flux[variable] - minus_flux[variable]
-                if flux_difference[variable] is None:
-                    flux_difference[variable] = axis_difference
-                else:
-                    flux_difference[variable] = flux_difference[variable] + axis_difference
+        flux_difference, stencil_per_axis = _stage_flux_difference(
+            load,
+            stage_ref,
+            mask_ref,
+            reconstruction,
+            interface_flux,
+            frame_indices_per_axis,
+            config,
+            num_vars,
+        )
 
         # --------------- ↑ Flux divergence ↑ ----------------
 
@@ -631,7 +789,9 @@ def _fv_stage_pallas_once(
     The kernel runs through ``_pallas_call_sharded`` so that on a device mesh
     every shard receives a periodic halo of the stencil reach instead of an
     all-gather. Derivatives are taken through the native stage
-    (``diffable_pallas_call_n``), which evaluates the same expressions.
+    (``diffable_pallas_call_n``), which evaluates the same expressions; the
+    reverse mode with the adjoint kernels wraps this call instead
+    (``_stage_with_adjoint_kernels``).
 
     Args:
         stage_primitive_state: The primitive state the fluxes are computed from.
@@ -837,7 +997,16 @@ def _fv_stage_pallas(
 
     inputs = (stage_primitive_state, base_primitive_state, stage_time_step, cleaning_speed, damping_factor, gamma,
               params)
+    adjoint_kernels = _fv_stage_adjoint_kernels_selected(stage_primitive_state, config, registered_variables)
     if not config.solver_config.first_order_flux_correction:
+        if adjoint_kernels:
+            return _stage_with_adjoint_kernels(
+                inputs,
+                lambda inputs: (evaluate(None, False, inputs), None),
+                reconstruction,
+                config,
+                registered_variables,
+            )
         return evaluate(None, False, inputs)
 
     def corrected_state_and_mask(inputs):
@@ -864,6 +1033,16 @@ def _fv_stage_pallas(
         _, correction_mask, _, primitive_state, _ = jax.lax.while_loop(has_new_cells, next_attempt, carry)
         return primitive_state, correction_mask
 
+    if adjoint_kernels:
+        # The final mask is a residual of the reverse rule: a constant of the derivative, as in the tangent below.
+        return _stage_with_adjoint_kernels(
+            inputs,
+            corrected_state_and_mask,
+            reconstruction,
+            config,
+            registered_variables,
+        )
+
     @jax.custom_jvp
     def corrected_stage(inputs):
         """The stage with the flux correction."""
@@ -882,3 +1061,121 @@ def _fv_stage_pallas(
 # -------------------------------------------------------------
 # =================== ↑ Stage entry points ↑ ==================
 # -------------------------------------------------------------
+
+# -------------------------------------------------------------
+# =================== ↓ Reverse-mode rule ↓ ===================
+# -------------------------------------------------------------
+
+
+def _fv_stage_adjoint_kernels_selected(
+    state,
+    config: SimulationConfig,
+    registered_variables: RegisteredVariables,
+) -> bool:
+    """
+    Whether the reverse rule of the stage is the adjoint kernels
+    (``_stage_adjoint_pallas.py``): the reverse mode
+    (``differentiation_mode == BACKWARDS``) with ``BackendConfig.pallas_adjoint``
+    where the forward kernel runs and the adjoint kernels hold the
+    configuration. Anything else takes the tangent of the native stage.
+
+    Args:
+        state: The (padded) primitive state.
+        config: The simulation configuration.
+        registered_variables: The registered variables.
+
+    Returns:
+        True if the stage takes the adjoint kernels in the reverse mode.
+    """
+    return (
+        config.differentiation_mode == BACKWARDS
+        and config.backend_config.pallas_adjoint
+        and _fv_stage_pallas_supported(state, config)
+        and _fv_stage_adjoint_supported(state, config, registered_variables)
+    )
+
+
+def _zero_cotangent(leaf):
+    """A correctly typed zero cotangent (float0 for leaves that are not inexact)."""
+    leaf = jnp.asarray(leaf)
+    if jnp.issubdtype(leaf.dtype, jnp.inexact):
+        return jnp.zeros_like(leaf)
+    return jnp.zeros(leaf.shape, dtype=jax.dtypes.float0)
+
+
+def _stage_with_adjoint_kernels(
+    inputs,
+    forward,
+    reconstruction: int,
+    config: SimulationConfig,
+    registered_variables: RegisteredVariables,
+):
+    """
+    The stage behind a ``jax.custom_vjp`` whose reverse rule is the adjoint
+    kernels. The forward runs the forward kernel (with the flux correction, its
+    attempts); the residuals are the inputs and the final correction mask.
+    ``gamma`` and the simulation parameters get zero cotangents (constants of
+    the derivative). Forward-mode differentiation is not available here.
+
+    Args:
+        inputs: ``(stage state, base state or None, beta dt, c_h, damping
+            factor, gamma, params)``.
+        forward: ``forward(inputs) -> (primitive state, correction mask or
+            None)``, the stage on the forward kernel.
+        reconstruction: ``DONOR_CELL`` or ``PIECEWISE_LINEAR``.
+        config: The simulation configuration.
+        registered_variables: The registered variables.
+
+    Returns:
+        The primitive state after the stage (ghost cells not updated).
+    """
+    stage_state, base_state, time_step, speed, damping, adiabatic_index, params = inputs
+    dtype = stage_state.dtype
+    scalars = tuple(jnp.asarray(value, dtype=dtype) for value in (time_step, speed, damping, adiabatic_index))
+
+    def stage_inputs(differentiable, simulation_params):
+        return (*differentiable, simulation_params)
+
+    @jax.custom_vjp
+    def stage(differentiable, simulation_params):
+        return forward(stage_inputs(differentiable, simulation_params))[0]
+
+    def stage_forward(differentiable, simulation_params):
+        primitive_state, correction_mask = forward(stage_inputs(differentiable, simulation_params))
+        return primitive_state, (differentiable, simulation_params, correction_mask)
+
+    def stage_backward(residuals, cotangent):
+        differentiable, simulation_params, correction_mask = residuals
+        stage_value, base_value, time_step_value, speed_value, damping_value, gamma_value = differentiable
+        stage_bar, base_bar, time_step_bar, speed_bar, damping_bar = _fv_stage_vjp_pallas(
+            stage_value,
+            base_value,
+            correction_mask,
+            time_step_value,
+            speed_value,
+            damping_value,
+            gamma_value,
+            cotangent,
+            reconstruction=reconstruction,
+            config=config,
+            params=simulation_params,
+            registered_variables=registered_variables,
+        )
+        differentiable_bar = (stage_bar, base_bar, time_step_bar, speed_bar, damping_bar, jnp.zeros_like(gamma_value))
+        return differentiable_bar, jax.tree_util.tree_map(_zero_cotangent, simulation_params)
+
+    stage.defvjp(stage_forward, stage_backward)
+    return stage((stage_state, base_state, *scalars), params)
+
+
+# -------------------------------------------------------------
+# =================== ↑ Reverse-mode rule ↑ ===================
+# -------------------------------------------------------------
+
+
+# The adjoint kernels build on the kernel blocks of this module and are
+# imported at the bottom, as everywhere in the package.
+from astronomix._finite_volume._stage_adjoint_pallas import (  # noqa: E402
+    _fv_stage_adjoint_supported,
+    _fv_stage_vjp_pallas,
+)

@@ -153,7 +153,11 @@ def _van_leer_half_difference_jvp(primals, tangents):
     # eps^(1/4): 1.2e-4 in float64, 1.9e-2 in float32 (rounding ties reach 1e-8 and 1e-2 of the larger difference)
     tolerance = jnp.finfo(jnp.result_type(difference_left)).eps ** 0.25
     at_kink = (larger > 0.0) & (smaller <= tolerance * larger)
-    weight = jnp.where(at_kink, 0.5, jnp.where(difference_left * difference_right > 0.0, 1.0, 0.0))
+    # The arms are typed tiles: a select between two bare literals would enter the Pallas/Triton lowering of the
+    # adjoint kernels (``_stage_adjoint_pallas.py``) as the default float type.
+    one = jnp.ones_like(difference_left)
+    zero = jnp.zeros_like(difference_left)
+    weight = jnp.where(at_kink, 0.5 * one, jnp.where(difference_left * difference_right > 0.0, one, zero))
     # The monotone branch: d/dΔ_L = Δ_R² / (Δ_L + Δ_R)², d/dΔ_R = Δ_L² / (Δ_L + Δ_R)².
     safe_sum = jnp.where(weight > 0.0, difference_left + difference_right, 1.0)
     tangent = weight * (
