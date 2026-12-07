@@ -89,9 +89,14 @@ class SinkParticleConfig(NamedTuple):
 
     #: Mass ε, in units of ρ_res ΔV, added to a seed's mass in the
     #: denominator of its position update, so that a seed that has accreted
-    #: little moves little. 0 moves a seed to the centre of mass of itself and
-    #: the accreted gas. Must be ≥ 0.
-    position_update_mass: float = 0.01
+    #: little moves little. With ε = 1 a seed moves as if it held at least the
+    #: gas of one cell at the density threshold: a light seed moves little
+    #: towards the small amounts of gas it takes, while a full sink, which
+    #: holds far more, moves almost as without it. Much smaller values let a
+    #: light seed follow the gas it takes so closely that the derivatives of
+    #: its position and velocity grow from step to step. 0 moves a seed to the
+    #: centre of mass of itself and the accreted gas. Must be ≥ 0.
+    position_update_mass: float = 1.0
 
     #: Width δ of the merging of a seed into a more active one within its
     #: accretion radius: a seed of activation a merges into one of activation

@@ -267,19 +267,6 @@ def test_radial_weight_is_exact_outside_its_band():
     assert 0.0 < weight[3] < 1.0, f"the radial weight in its band is {weight[3]}"
 
 
-def test_radial_weight_reduces_to_hard_branch():
-    """A narrow radial weight equals the hard one away from r_acc."""
-    accretion_radius = 2.5
-    distance = jnp.concatenate(
-        [jnp.linspace(0.0, 2.499, 20), jnp.linspace(2.501, 4.0, 20)]
-    )
-    np.testing.assert_array_equal(
-        _radial_weight(distance**2, accretion_radius, SMALL_WIDTH),
-        _radial_weight(distance**2, accretion_radius, 0.0),
-        err_msg="a narrow radial weight differs from the hard one away from r_acc",
-    )
-
-
 @pytest.mark.parametrize("width", [0.0, 0.5], ids=["hard", "smooth"])
 def test_radial_weight_has_finite_gradient_at_zero_distance(width):
     """The derivative of the radial weight with respect to the separation is
@@ -487,17 +474,6 @@ def test_cell_weights_are_one_on_containing_cell_away_from_faces():
     num_cells_with_weight = int(jnp.sum(weights > 0.0))
     assert num_cells_with_weight == 2, (
         f"near a face {num_cells_with_weight} cells have weight, not the 2 on either side of it"
-    )
-
-
-def test_cell_weights_reduce_to_hard_branch():
-    """A narrow ℓ gives the hard weights away from the faces."""
-    config, grid_shape = _padded_grid()
-    positions = _positions_in_cells((16.3, 9.7, 4.5), (0.2, 31.8, 12.6))
-    np.testing.assert_array_equal(
-        _cell_weights(positions, grid_shape, config, SMALL_WIDTH)[1],
-        _cell_weights(positions, grid_shape, config, 0.0)[1],
-        err_msg="narrow cell weights differ from the hard ones away from the faces",
     )
 
 

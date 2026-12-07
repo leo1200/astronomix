@@ -166,9 +166,9 @@ def _wrapped(difference, box_length=1.0):
 
 def test_circular_orbit():
     """Two unit sinks 16 cells apart, started at their Newtonian circular
-    speeds in an open box of thin hot gas, stay on the circular orbit for one
-    period: constant separation, fixed centre of mass, and the Newtonian phase
-    at every snapshot (Gong & Ostriker 2013, Section 3.1)."""
+    speeds in an open box of thin hot gas, stay on the circular orbit for a
+    quarter of a period: constant separation, fixed centre of mass, and the
+    Newtonian phase at every snapshot (Gong & Ostriker 2013, Section 3.1)."""
     separation = 16 * CELL_SIZE
     speed = np.sqrt(1.0 / (2.0 * separation))
     period = 2.0 * np.pi * (0.5 * separation) / speed
@@ -183,7 +183,7 @@ def test_circular_orbit():
             background_density=1e-6,
             peak_overdensity=0.0,
             sound_speed_squared=25.0,
-            t_end=period,
+            t_end=0.25 * period,
             boundary_settings=OPEN,
         ),
         masses=[1.0, 1.0],

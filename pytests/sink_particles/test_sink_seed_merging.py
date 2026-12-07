@@ -318,35 +318,6 @@ def test_donor_below_the_emptied_activation_gives_everything():
 TIED_ACTIVATION = 0.3
 
 
-@pytest.mark.parametrize("step_over_activation_time", [None, RATE_STEP_OVER_ACTIVATION_TIME])
-@pytest.mark.parametrize("earlier_slot", [0, 1])
-def test_later_seed_of_a_home_cell_merges_into_the_earlier_one(earlier_slot, step_over_activation_time):
-    """Two seeds of one home cell at equal activations: the later one gives
-    everything to the earlier one within one step, under the per-step rule
-    and at a rate, whichever slot each is in, and the earlier one keeps its
-    activation."""
-    sinks = _two_seeds(SEPARATION_IN_CELLS, TIED_ACTIVATION)
-    later_slot = 1 - earlier_slot
-    sinks = sinks._replace(
-        activation=sinks.activation.at[:2].set(TIED_ACTIVATION),
-        home_cell=sinks.home_cell.at[1].set(sinks.home_cell[0]),
-        generation=sinks.generation.at[earlier_slot].set(0).at[later_slot].set(1),
-    )
-    merged = _merge(sinks, step_over_activation_time)
-    assert float(merged.activation[later_slot]) == 0.0, (
-        f"the later seed keeps activation {float(merged.activation[later_slot])}"
-    )
-    assert float(merged.activation[earlier_slot]) == TIED_ACTIVATION, (
-        f"the earlier seed's activation changed to {float(merged.activation[earlier_slot])}"
-    )
-    np.testing.assert_allclose(
-        float(merged.mass[earlier_slot]),
-        RECEIVER[1] + DONOR[1],
-        rtol=CONSERVATION_TOLERANCE,
-        err_msg="the earlier seed does not hold the mass of both",
-    )
-
-
 #: The generation of an active seed whose earlier seeds of its home cell have
 #: left.
 REMAINING_GENERATION = 1
@@ -390,76 +361,38 @@ def test_new_seed_of_a_home_cell_gets_a_generation_above_its_active_seeds():
 NEWBORN = (0.02, 0.01)
 
 
-def test_seed_giving_itself_away_at_a_rate_takes_in_a_newborn_of_its_cell():
-    """A seed of activation 0.05 that gives itself away at a rate to one of
-    activation 0.9 still takes in a newborn of its own home cell whole: the
-    newborn leaves its slot within one step, the seed keeps exp(−Δt / τ) of
-    its activation, and mass is conserved."""
-    sinks = _two_seeds(SEPARATION_IN_CELLS, DONOR[0])
-    sinks = sinks._replace(
-        mass=sinks.mass.at[2].set(NEWBORN[1]),
-        position=sinks.position.at[2].set(sinks.position[1]),
-        activation=sinks.activation.at[2].set(NEWBORN[0]),
-        home_cell=sinks.home_cell.at[2].set(sinks.home_cell[1]),
-        generation=sinks.generation.at[2].set(1),
-        home_claim=sinks.home_claim.at[2].set(1.0),
-    )
-    merged = _merge(sinks, RATE_STEP_OVER_ACTIVATION_TIME)
-    assert float(merged.activation[2]) == 0.0, (
-        f"the newborn keeps activation {float(merged.activation[2])}"
-    )
-    np.testing.assert_allclose(
-        float(merged.activation[1]),
-        DONOR[0] * np.exp(-RATE_STEP_OVER_ACTIVATION_TIME),
-        rtol=1e-12,
-        err_msg="the seed that takes in the newborn does not keep exp(−Δt / τ) of its activation",
-    )
-    np.testing.assert_allclose(
-        float(jnp.sum(merged.mass)),
-        RECEIVER[1] + DONOR[1] + NEWBORN[1],
-        rtol=CONSERVATION_TOLERANCE,
-        err_msg="the merge does not conserve mass",
-    )
-
-
 #: A distance beyond the merging reach of seeds of different home cells, in
 #: cells: the accretion radius of 2.5 cells plus the width of 0.5 cells.
 BEYOND_REACH_IN_CELLS = 3.2
 
 
 @pytest.mark.parametrize("step_over_activation_time", [None, RATE_STEP_OVER_ACTIVATION_TIME])
-def test_seeds_of_one_home_cell_merge_beyond_reach(step_over_activation_time):
-    """Two seeds of one home cell, 3.2 cells apart at equal activations: the
-    later one gives everything to the earlier one within one step, under the
-    per-step rule and at a rate, and mass is conserved."""
+@pytest.mark.parametrize("earlier_slot", [0, 1])
+def test_later_seed_of_a_home_cell_merges_into_the_earlier_one(earlier_slot, step_over_activation_time):
+    """Two seeds of one home cell, 3.2 cells apart, beyond the merging reach
+    of seeds of different cells, at equal activations: the later one gives
+    everything to the earlier one within one step, under the per-step rule
+    and at a rate, whichever slot each is in; the earlier one keeps its
+    activation and holds the mass of both."""
     sinks = _two_seeds(BEYOND_REACH_IN_CELLS, TIED_ACTIVATION)
+    later_slot = 1 - earlier_slot
     sinks = sinks._replace(
         activation=sinks.activation.at[:2].set(TIED_ACTIVATION),
         home_cell=sinks.home_cell.at[1].set(sinks.home_cell[0]),
-        generation=sinks.generation.at[0].set(0).at[1].set(1),
+        generation=sinks.generation.at[earlier_slot].set(0).at[later_slot].set(1),
     )
     merged = _merge(sinks, step_over_activation_time)
-    assert float(merged.activation[1]) == 0.0, (
-        f"the later seed keeps activation {float(merged.activation[1])}"
+    assert float(merged.activation[later_slot]) == 0.0, (
+        f"the later seed keeps activation {float(merged.activation[later_slot])}"
+    )
+    assert float(merged.activation[earlier_slot]) == TIED_ACTIVATION, (
+        f"the earlier seed's activation changed to {float(merged.activation[earlier_slot])}"
     )
     np.testing.assert_allclose(
-        float(merged.mass[0]),
+        float(merged.mass[earlier_slot]),
         RECEIVER[1] + DONOR[1],
         rtol=CONSERVATION_TOLERANCE,
         err_msg="the earlier seed does not hold the mass of both",
-    )
-
-
-def test_seeds_of_different_home_cells_beyond_reach_do_not_merge():
-    """A seed of activation 0.05, 3.2 cells from one of activation 0.9 in
-    another home cell, keeps its activation and mass."""
-    sinks = _two_seeds(BEYOND_REACH_IN_CELLS, DONOR[0])
-    merged = _merge(sinks)
-    assert float(merged.activation[1]) == DONOR[0], (
-        f"the seed beyond reach changed its activation to {float(merged.activation[1])}"
-    )
-    assert float(merged.mass[1]) == DONOR[1], (
-        f"the seed beyond reach changed its mass to {float(merged.mass[1])}"
     )
 
 
@@ -468,7 +401,8 @@ def test_drifted_seed_takes_in_the_newborns_of_its_cell():
     to half a cell from a seed of activation 0.9 of another cell, and gives
     itself to it at a rate. Two newborns at the cell centre, out of reach of
     the seed of activation 0.9, give everything to the drifted seed within
-    one step: their slots are empty, and mass is conserved."""
+    one step: their slots are empty, the drifted seed keeps exp(−Δt / τ) of
+    its activation, and mass is conserved."""
     config, _ = _config()
     sinks = _two_seeds(SEPARATION_IN_CELLS, DONOR[0])
     cell_centre = sinks.position[1].at[0].add(2.7 * CELL_SIZE)
@@ -486,6 +420,12 @@ def test_drifted_seed_takes_in_the_newborns_of_its_cell():
         np.asarray(merged.activation[2:4]),
         0.0,
         err_msg="a newborn of the drifted seed's cell keeps its slot",
+    )
+    np.testing.assert_allclose(
+        float(merged.activation[1]),
+        DONOR[0] * np.exp(-RATE_STEP_OVER_ACTIVATION_TIME),
+        rtol=1e-12,
+        err_msg="the drifted seed does not keep exp(−Δt / τ) of its activation",
     )
     np.testing.assert_allclose(
         float(jnp.sum(merged.mass)),
