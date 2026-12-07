@@ -84,10 +84,12 @@ from astronomix._pallas_helpers import (
     _as_3tuple_block_shape,
     _backend_is_pallas,
     _current_pallas_mesh,
+    _mesh_split_axes,
     _pallas_call_sharded,
     _pallas_compiler_params,
     _shard_cells,
     _shifted_index,
+    _tiling_grid,
     diffable_pallas_call_n,
     pl,
 )
@@ -152,7 +154,41 @@ def _fv_stage_pallas_supported(state, config: SimulationConfig) -> bool:
     for extent, block in zip(_interior_spatial_shape(state, config), block_shape[:ndim], strict=True):
         if extent % block != 0:
             return False
-    return True
+    return _shards_tiled_by_block(state, config)
+
+
+def _shards_tiled_by_block(state, config: SimulationConfig) -> bool:
+    """
+    Whether the block of the kernel tiles the cells of every shard of the
+    active device mesh (always without a mesh). The kernel resolves its block
+    on the shard it runs on (``_fv_stage_pallas_local``); a shard the block
+    does not tile would leave cells unwritten, so such a run takes the native
+    stage.
+
+    Args:
+        state: The (unpadded, periodic-roll) primitive state.
+        config: The simulation configuration.
+
+    Returns:
+        True if every shard is tiled (or there is no mesh).
+    """
+    split_axes = _mesh_split_axes(state)
+    if not split_axes:
+        return True
+    ndim = int(config.dimensionality)
+    shard_extents = [int(extent) for extent in state.shape[1:]]
+    for axis, num_devices in split_axes:
+        if shard_extents[axis] % num_devices != 0:
+            return False
+        shard_extents[axis] //= num_devices
+    block_shape = _as_3tuple_block_shape(
+        config.backend_config.pallas_block_shape,
+        ndim,
+        spatial_shape=tuple(shard_extents),
+    )
+    return all(
+        extent % block == 0 and extent >= block for extent, block in zip(shard_extents, block_shape[:ndim])
+    )
 
 
 # -------------------------------------------------------------
@@ -473,7 +509,9 @@ def _fv_stage_pallas_local(
     block_extents = _as_3tuple_block_shape(
         config.backend_config.pallas_block_shape, ndim, spatial_shape=interior_extents
     )
-    grid = tuple(interior_extents[axis] // block_extents[axis] for axis in range(ndim))
+    # The support predicate refuses a grid or a shard the block does not tile; refuse here as well rather than
+    # leave cells unwritten.
+    grid = _tiling_grid(interior_extents[:ndim], block_extents[:ndim], "finite-volume stage")
 
     frame_indices_per_axis = [
         _interface_frame_indices(axis, config, registered_variables) for axis in range(1, ndim + 1)
