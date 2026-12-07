@@ -8,7 +8,9 @@ without ``aux_backward``), the differentiation raises instead of returning a sil
 
 Schemes: VL2-FV (the stage adjoint kernels; GLM MHD with HLLD and the isothermal gas with HLL), R5-FD (the
 Riemann-flux scheme with its own adjoint kernels, hydrodynamic form, 1D; and with the straight-through rule, whose
-reverse mode takes the sibling's adjoint kernels in the MHD form, 3D, compiled only).
+reverse mode takes the sibling's adjoint kernels in the MHD form, 3D, compiled only). The straight-through
+derivative is compared with the native tangent only: it is the sibling's derivative along the scheme's trajectory,
+which no central difference of a forward map measures.
 
     JAX_PLATFORMS=cpu python -m pytest -m "" pytests/differentiability/test_adjoint_kernel_parameter_derivatives.py
 """
@@ -142,7 +144,11 @@ def _check_parameter_derivative(case_name, interpret):
         print(f"{case_name}: adjoint kernels {with_kernels:+.10e}, native tangent {with_native_tangent:+.10e}, "
               f"central difference {central:+.10e}")
         assert abs(with_kernels - with_native_tangent) <= KERNEL_TOLERANCE * abs(with_native_tangent)
-        assert abs(with_kernels - central) <= DIFFERENCE_TOLERANCE * abs(central)
+        if CASES[case_name][0] != "r5_straight_through":
+            # The straight-through rule takes the sibling's derivative along the configured scheme's trajectory: it
+            # is the derivative of no forward map, so no central difference measures it (on this case, float64:
+            # -0.26854 against -0.24236 for the scheme's map and -0.3346 for the sibling's).
+            assert abs(with_kernels - central) <= DIFFERENCE_TOLERANCE * abs(central)
 
 
 @pytest.mark.slow
