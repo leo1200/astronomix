@@ -31,6 +31,7 @@ from contextlib import contextmanager
 # jax
 import jax
 import jax.numpy as jnp
+from jax.custom_derivatives import SymbolicZero, custom_vjp_primal_tree_values
 from jax.sharding import (
     Mesh,
     NamedSharding,
@@ -1292,7 +1293,7 @@ def diffable_pallas_call_n(primals, *, pallas_branch, native_branch):
     return pallas_with_native_tangent(*primals)
 
 
-def pallas_vjp_call(state, aux, *, pallas_forward, pallas_backward):
+def pallas_vjp_call(state, aux, *, pallas_forward, pallas_backward, aux_backward=None):
     """
     Run ``pallas_forward(state, aux)`` behind a ``jax.custom_vjp`` boundary
     whose reverse rule is a hand-written Pallas adjoint kernel
@@ -1303,14 +1304,17 @@ def pallas_vjp_call(state, aux, *, pallas_forward, pallas_backward):
     backward pass on the Pallas/GPU backend: ``pallas_backward(state, aux,
     cotangent)`` returns the input cotangent ``d(loss)/d(state)`` directly.
 
-    Differentiates with respect to ``state`` only. ``aux`` (e.g. the traced
-    ``SimulationParams``) is threaded through the boundary and given a zero
-    cotangent; it must be passed explicitly rather than closed over because
-    ``jax.custom_vjp`` cannot capture traced values in its forward/backward
-    closures (only static data such as config or axis may be closed over by
-    the two branches). Treating the physical constants as non-differentiable
-    matches the inverse-problem regime (gradients with respect to the state,
-    not the parameters).
+    ``aux`` (e.g. the traced ``SimulationParams``) is passed explicitly rather
+    than closed over because ``jax.custom_vjp`` cannot capture traced values in
+    its forward/backward closures (only static data such as config or axis may
+    be closed over by the two branches). The adjoint kernels give no
+    derivative with respect to it: when ``aux`` carries a derivative (a
+    gradient with respect to the physical constants), its cotangent comes from
+    ``aux_backward(state, aux, cotangent)``, the VJP of the native form with
+    respect to ``aux`` alone, and without ``aux_backward`` the differentiation
+    raises instead of returning a zero derivative. The rule is defined with
+    symbolic zeros, which tell it whether ``aux`` is differentiated; a gradient
+    with respect to the state alone runs the adjoint kernels only.
 
     NOTE: ``jax.custom_vjp`` supports reverse mode only; ``jax.jvp`` /
     forward-mode AD on this boundary raises. For forward mode use
@@ -1318,10 +1322,13 @@ def pallas_vjp_call(state, aux, *, pallas_forward, pallas_backward):
 
     Args:
         state: The differentiable state argument.
-        aux: Non-differentiable traced data (e.g. the simulation parameters).
+        aux: Traced data the kernels take as constants (e.g. the simulation
+            parameters).
         pallas_forward: The Pallas forward kernel, ``(state, aux) -> out``.
         pallas_backward: The Pallas adjoint kernel,
             ``(state, aux, cotangent) -> state_cotangent``.
+        aux_backward: ``(state, aux, cotangent) -> aux_cotangent`` for a
+            differentiated ``aux``, or ``None`` (differentiating ``aux`` raises).
 
     Returns:
         ``pallas_forward(state, aux)``.
@@ -1332,22 +1339,31 @@ def pallas_vjp_call(state, aux, *, pallas_forward, pallas_backward):
         return pallas_forward(state_argument, aux_argument)
 
     def forward_with_residuals(state_argument, aux_argument):
-        return pallas_forward(state_argument, aux_argument), (state_argument, aux_argument)
+        aux_perturbed = any(leaf.perturbed for leaf in jax.tree_util.tree_leaves(aux_argument))
+        state_argument = custom_vjp_primal_tree_values(state_argument)
+        aux_argument = custom_vjp_primal_tree_values(aux_argument)
+        if aux_perturbed and aux_backward is None:
+            raise NotImplementedError(
+                "The Pallas adjoint kernels (BackendConfig.pallas_adjoint=True) give no derivative with respect to "
+                "the simulation parameters, which this differentiation asks for. Differentiate with "
+                "BackendConfig.pallas_adjoint=False (the native tangent of the kernels)."
+            )
+        # ``None`` marks an ``aux`` without a derivative, the primals of its derivative otherwise.
+        aux_primals = (state_argument, aux_argument) if aux_perturbed else None
+        residuals = (state_argument, aux_argument, aux_primals)
+        return pallas_forward(state_argument, aux_argument), residuals
 
     def backward(residuals, cotangent):
-        state_argument, aux_argument = residuals
+        state_argument, aux_argument, aux_primals = residuals
+        if type(cotangent) is SymbolicZero:
+            return None, None
         state_cotangent = pallas_backward(state_argument, aux_argument, cotangent)
+        aux_cotangent = None
+        if aux_primals is not None:
+            aux_cotangent = aux_backward(state_argument, aux_argument, cotangent)
+        return state_cotangent, aux_cotangent
 
-        def zero_cotangent(leaf):
-            """Correctly typed zero cotangent (float0 for non-inexact leaves)."""
-            leaf = jnp.asarray(leaf)
-            if jnp.issubdtype(leaf.dtype, jnp.inexact):
-                return jnp.zeros_like(leaf)
-            return jnp.zeros(leaf.shape, dtype=jax.dtypes.float0)
-
-        return (state_cotangent, jax.tree_util.tree_map(zero_cotangent, aux_argument))
-
-    pallas_with_pallas_adjoint.defvjp(forward_with_residuals, backward)
+    pallas_with_pallas_adjoint.defvjp(forward_with_residuals, backward, symbolic_zeros=True)
     return pallas_with_pallas_adjoint(state, aux)
 
 
