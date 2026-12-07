@@ -136,6 +136,29 @@ def _fv_stage_adjoint_supported(state, config: SimulationConfig, registered_vari
 # -------------------------------------------------------------
 
 
+def _adjoint_block_extents(extents, config: SimulationConfig):
+    """
+    The block of the adjoint kernels on the cells they write: the configured
+    block where it tiles them, else the default block. The forward kernel's
+    block tiles the interior, which in the ghost-cell layout is not the work
+    layout of the adjoint (the padded extents rounded up to
+    ``GHOST_LAYOUT_MULTIPLE``, which the default block tiles); the adjoint's
+    block is free, as no forward value is shared between the kernels.
+
+    Args:
+        extents: The extents of the cells the kernels write.
+        config: The simulation configuration.
+
+    Returns:
+        The block shape as a 3-tuple.
+    """
+    ndim = int(config.dimensionality)
+    configured = _as_3tuple_block_shape(config.backend_config.pallas_block_shape, ndim, spatial_shape=extents)
+    if all(extent % block == 0 and extent >= block for extent, block in zip(extents, configured[:ndim])):
+        return configured
+    return _as_3tuple_block_shape(None, ndim, spatial_shape=extents)
+
+
 def _adjoint_grid(state, config: SimulationConfig):
     """
     The cells the adjoint kernels write (the work layout of the state, on a
@@ -144,7 +167,7 @@ def _adjoint_grid(state, config: SimulationConfig):
     """
     ndim = int(config.dimensionality)
     extents = _shard_cells(state.shape[1:])[1]
-    block_extents = _as_3tuple_block_shape(config.backend_config.pallas_block_shape, ndim, spatial_shape=extents)
+    block_extents = _adjoint_block_extents(extents, config)
     grid = _tiling_grid(extents, block_extents[:ndim], "finite-volume stage adjoint")
     return extents, block_extents, grid
 
@@ -260,6 +283,14 @@ def _write_rows(out_ref, first_row, values):
         out_ref[(row,) + (slice(None),) * (out_ref.ndim - 1)] = value
 
 
+def _any_nonzero(values):
+    """Where any of the tiles ``values`` is not zero (a NaN counts as not zero)."""
+    active = values[0] != 0.0
+    for value in values[1:]:
+        active = active | (value != 0.0)
+    return active
+
+
 # -------------------------------------------------------------
 # ======================= ↑ Kernel calls ↑ ====================
 # -------------------------------------------------------------
@@ -277,6 +308,7 @@ def _cell_adjoint_pallas(
     scalars,
     *,
     reconstruction: int,
+    guard_inactive: bool,
     config: SimulationConfig,
     registered_variables: RegisteredVariables,
 ):
@@ -293,6 +325,9 @@ def _cell_adjoint_pallas(
         scalars: ``beta dt``, ``c_h``, the damping factor, ``gamma``, the two
             floors and the parameters of a barotropic law (typed like the state).
         reconstruction: ``DONOR_CELL`` or ``PIECEWISE_LINEAR``.
+        guard_inactive: Write zeros at a cell whose output cotangent is zero
+            (the extended ghost-cell layout: there the stage's value is not
+            needed, and a non-finite value would turn the zero into NaN).
         config: The simulation configuration.
         registered_variables: The registered variables.
 
@@ -383,8 +418,14 @@ def _cell_adjoint_pallas(
                 zero_tile + damping_factor,
             )
             flux_difference_bar, base_bar, time_step_bar, damping_bar = tail_vjp(cotangent)
-            _write_rows(rows_ref, 0, list(flux_difference_bar) + [time_step_bar, damping_bar])
-            _write_rows(base_cotangent_ref, 0, base_bar)
+            cell_rows = list(flux_difference_bar) + [time_step_bar, damping_bar]
+            base_rows = list(base_bar)
+            if guard_inactive:
+                active = _any_nonzero(cotangent)
+                cell_rows = [jnp.where(active, value, jnp.zeros_like(value)) for value in cell_rows]
+                base_rows = [jnp.where(active, value, jnp.zeros_like(value)) for value in base_rows]
+            _write_rows(rows_ref, 0, cell_rows)
+            _write_rows(base_cotangent_ref, 0, base_rows)
 
         return _adjoint_pallas_call(
             kernel,
@@ -428,7 +469,7 @@ def _face_adjoint_pallas(
     *,
     axis: int,
     reconstruction: int,
-    guard_inactive_faces: bool,
+    guard_inactive: bool,
     config: SimulationConfig,
     registered_variables: RegisteredVariables,
 ):
@@ -443,7 +484,7 @@ def _face_adjoint_pallas(
         scalars: The scalars of the cell kernel.
         axis: The spatial axis (0-based) of the faces.
         reconstruction: ``DONOR_CELL`` or ``PIECEWISE_LINEAR``.
-        guard_inactive_faces: Write zeros at a face whose flux cotangent is
+        guard_inactive: Write zeros at a face whose flux cotangent is
             zero (the extended ghost-cell layout, where such faces lie between
             cells the stage does not write and their vjp is not needed).
         config: The simulation configuration.
@@ -534,13 +575,11 @@ def _face_adjoint_pallas(
                 speed_bar = jnp.where(corrected, first_speed_bar, speed_bar)
 
             values = left_bar + right_bar + [speed_bar]
-            if guard_inactive_faces:
+            if guard_inactive:
                 # Outside the interior of the ghost-cell layout the vjp of a face between two cells the stage does not
                 # write is not needed (its flux cotangent is zero), and the extended cells may hold states whose
                 # derivatives are not finite.
-                active = flux_cotangent[0] != 0.0
-                for value in flux_cotangent[1:]:
-                    active = active | (value != 0.0)
+                active = _any_nonzero(flux_cotangent)
                 values = [jnp.where(active, value, jnp.zeros_like(value)) for value in values]
             _write_rows(out_ref, 0, values)
 
@@ -581,6 +620,7 @@ def _gather_adjoint_pallas(
     *,
     axis: int,
     reconstruction: int,
+    guard_inactive: bool,
     config: SimulationConfig,
 ):
     """
@@ -601,6 +641,9 @@ def _gather_adjoint_pallas(
         accumulator: The cotangent so far (aliased to the result), or ``None``.
         axis: The spatial axis (0-based).
         reconstruction: ``DONOR_CELL`` or ``PIECEWISE_LINEAR``.
+        guard_inactive: Skip the vjp of a reconstruction whose two face
+            values have zero cotangents (the extended ghost-cell layout: there
+            the cells may hold states whose derivatives are not finite).
         config: The simulation configuration.
 
     Returns:
@@ -674,7 +717,11 @@ def _gather_adjoint_pallas(
                         left_face_bar,
                     )
                     # The cell j is the right neighbour of j - 1, the centre of j and the left neighbour of j + 1.
-                    add(variable, {-1: plus_bar, 0: center_bar, 1: minus_bar}[center])
+                    contribution = {-1: plus_bar, 0: center_bar, 1: minus_bar}[center]
+                    if guard_inactive:
+                        active = _any_nonzero([right_face_bar, left_face_bar])
+                        contribution = jnp.where(active, contribution, jnp.zeros_like(contribution))
+                    add(variable, contribution)
             _write_rows(out_ref, 0, total)
 
         (result,) = _adjoint_pallas_call(
@@ -828,6 +875,10 @@ def _fv_stage_vjp_pallas(
         params.minimum_pressure,
     ) + law_parameters
     scalars = tuple(jnp.asarray(value, dtype=dtype) for value in scalar_values)
+    # In the ghost-cell layout the kernels skip what lies outside the stage's reach (cells and faces with zero
+    # cotangents), where the padded and extended state need not be finite (for example the corner ghost cells,
+    # which no interior update reads).
+    guard_inactive = ghost_layout is not None
 
     def adjoint(mask):
         """The kernels with the correction mask ``mask`` (``None``: no corrected face)."""
@@ -838,6 +889,7 @@ def _fv_stage_vjp_pallas(
             output_cotangent,
             scalars,
             reconstruction=reconstruction,
+            guard_inactive=guard_inactive,
             config=config,
             registered_variables=registered_variables,
         )
@@ -852,7 +904,7 @@ def _fv_stage_vjp_pallas(
                 scalars,
                 axis=axis,
                 reconstruction=reconstruction,
-                guard_inactive_faces=ghost_layout is not None,
+                guard_inactive=guard_inactive,
                 config=config,
                 registered_variables=registered_variables,
             )
@@ -864,6 +916,7 @@ def _fv_stage_vjp_pallas(
                 accumulator,
                 axis=axis,
                 reconstruction=reconstruction,
+                guard_inactive=guard_inactive,
                 config=config,
             )
         stage_bar = stripped(accumulator)
