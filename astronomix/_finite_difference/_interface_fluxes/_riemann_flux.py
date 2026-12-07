@@ -2009,9 +2009,11 @@ def interface_flux(
         are differentiated.
         """
         derivative_branch = sibling_branch if straight_through else native_branch
-        _, parameters_vjp = jax.vjp(lambda parameter_values: derivative_branch(*inputs, parameter_values), parameters)
-        (parameters_bar,) = parameters_vjp(flux_cotangent)
-        return parameters_bar
+        return kernel_parameters_cotangent(
+            lambda parameter_values: derivative_branch(*inputs, parameter_values),
+            parameters,
+            flux_cotangent,
+        )
 
     backward = config.differentiation_mode == BACKWARDS and config.backend_config.pallas_adjoint
     if backward and (not straight_through or sibling_adjoint_kernels_selected(conserved_state, config)):
@@ -2032,7 +2034,11 @@ def interface_flux(
 
 # The kernel module is the compiled form of this module and is imported at the
 # bottom, as everywhere in the package.
-from astronomix._pallas_helpers import diffable_pallas_call_n, pallas_vjp_call  # noqa: E402
+from astronomix._pallas_helpers import (  # noqa: E402
+    diffable_pallas_call_n,
+    kernel_parameters_cotangent,
+    pallas_vjp_call,
+)
 from astronomix._finite_difference._interface_fluxes._riemann_flux_pallas import (  # noqa: E402
     _interface_flux_pallas,
     _interface_flux_vjp_pallas,

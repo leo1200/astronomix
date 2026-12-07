@@ -192,3 +192,29 @@ def test_adjoint_kernel_without_a_parameter_rule_raises():
         )
 
     assert float(jax.grad(call_with_rule, argnums=1)(state, aux)) == pytest.approx(3.0)
+
+
+def test_parameters_no_kernel_reads_need_no_parameter_rule():
+    """
+    With simulation parameters as ``aux`` only the fields the kernels read (``KERNEL_PARAMETER_FIELDS``, the gas
+    constants) count: a derivative with respect to another field (here ``t_end``, as the weights of a network in
+    ``per_step_update_params`` would be) runs without ``aux_backward`` and is zero through the kernels, one with
+    respect to gamma raises.
+    """
+
+    def forward(state, params):
+        return state * params.gamma
+
+    def backward(state, params, cotangent):
+        return cotangent * params.gamma
+
+    def call(state, t_end, gamma):
+        params = SimulationParams(gamma=gamma, t_end=t_end)
+        return jnp.sum(pallas_vjp_call(state, params, pallas_forward=forward, pallas_backward=backward) * t_end)
+
+    state = jnp.arange(3.0)
+    t_end, gamma = jnp.asarray(2.0), jnp.asarray(1.5)
+    # through the kernels the result does not depend on t_end; the factor t_end outside gives sum(state * gamma)
+    assert float(jax.grad(call, argnums=1)(state, t_end, gamma)) == pytest.approx(4.5)
+    with pytest.raises(NotImplementedError, match="pallas_adjoint=False"):
+        jax.grad(call, argnums=2)(state, t_end, gamma)

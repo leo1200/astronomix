@@ -866,9 +866,11 @@ that a kernel differentiates must have typed arms (the f64 Triton lowering);
 (6) the physical constants (gamma, the floors, the barotropic law) are not in
 the kernels. The `custom_vjp` is defined with `symbolic_zeros=True`, so its
 forward rule sees which inputs are perturbed: a gradient with respect to the
-state runs the kernels only, and only when gamma or `params` are
-differentiated does the backward add their cotangents from the VJP of the
-native stage with respect to them alone (`_native_parameter_cotangents`). A
+state runs the kernels only, and only when gamma or a gas constant the
+kernels read (`KERNEL_PARAMETER_FIELDS`) is differentiated does the backward
+add their cotangents from the VJP of the native stage with respect to them
+alone (`_native_parameter_cotangents`); other fields of `params` (a network in
+`per_step_update_params`) never trigger it. A
 zero cotangent there would be a silent, plausible-looking wrong gradient (the
 parameters also act outside the stage). The Riemann-flux scheme does the same
 through `pallas_vjp_call(..., aux_backward=...)`; the WENO adjoint kernels,

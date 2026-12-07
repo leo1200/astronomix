@@ -52,6 +52,7 @@ from astronomix.option_classes.simulation_config import (
 
 # astronomix containers
 from astronomix.option_classes.simulation_config import SimulationConfig
+from astronomix.option_classes.simulation_params import SimulationParams
 
 # Pallas and Triton are optional: a CPU-only or older JAX install may lack one
 # or both. They are imported defensively so that the rest of the module loads
@@ -1293,6 +1294,52 @@ def diffable_pallas_call_n(primals, *, pallas_branch, native_branch):
     return pallas_with_native_tangent(*primals)
 
 
+#: The fields of ``SimulationParams`` that the flux and stage kernels read: the gas constants and the floors. They
+#: are the parameters whose derivative the reverse rules of the adjoint kernels must give (the other fields, such as
+#: the weights of a network in ``per_step_update_params``, do not reach a kernel).
+KERNEL_PARAMETER_FIELDS = (
+    "gamma",
+    "isothermal_sound_speed",
+    "polytropic_constant",
+    "polytropic_exponent",
+    "minimum_density",
+    "minimum_pressure",
+)
+
+
+def kernel_parameters_perturbed(params) -> bool:
+    """
+    Inside the forward rule of a ``custom_vjp`` with symbolic zeros: whether
+    a field of ``KERNEL_PARAMETER_FIELDS`` of ``params`` (a ``SimulationParams``
+    of ``CustomVJPPrimal`` leaves; any other pytree: any leaf) is differentiated.
+    """
+    if isinstance(params, SimulationParams):
+        leaves = jax.tree_util.tree_leaves([getattr(params, field) for field in KERNEL_PARAMETER_FIELDS])
+    else:
+        leaves = jax.tree_util.tree_leaves(params)
+    return any(leaf.perturbed for leaf in leaves)
+
+
+def kernel_parameters_cotangent(function, params: SimulationParams, cotangent) -> SimulationParams:
+    """
+    The cotangent of ``params`` for the VJP of ``function(params)`` with
+    respect to the fields of ``KERNEL_PARAMETER_FIELDS`` alone (``None``, a zero
+    cotangent, for the other fields).
+
+    Args:
+        function: A function of the simulation parameters.
+        params: The simulation parameters.
+        cotangent: The cotangent of ``function(params)``.
+
+    Returns:
+        The cotangent, shaped like ``params``.
+    """
+    constants = {field: getattr(params, field) for field in KERNEL_PARAMETER_FIELDS}
+    _, constants_vjp = jax.vjp(lambda values: function(params._replace(**values)), constants)
+    (constants_bar,) = constants_vjp(cotangent)
+    return type(params)(**{field: constants_bar.get(field) for field in params._fields})
+
+
 def pallas_vjp_call(state, aux, *, pallas_forward, pallas_backward, aux_backward=None):
     """
     Run ``pallas_forward(state, aux)`` behind a ``jax.custom_vjp`` boundary
@@ -1308,13 +1355,15 @@ def pallas_vjp_call(state, aux, *, pallas_forward, pallas_backward, aux_backward
     than closed over because ``jax.custom_vjp`` cannot capture traced values in
     its forward/backward closures (only static data such as config or axis may
     be closed over by the two branches). The adjoint kernels give no
-    derivative with respect to it: when ``aux`` carries a derivative (a
-    gradient with respect to the physical constants), its cotangent comes from
+    derivative with respect to it: when a part of ``aux`` the kernels read
+    carries a derivative (for simulation parameters the fields of
+    ``KERNEL_PARAMETER_FIELDS``, the gas constants), its cotangent comes from
     ``aux_backward(state, aux, cotangent)``, the VJP of the native form with
-    respect to ``aux`` alone, and without ``aux_backward`` the differentiation
-    raises instead of returning a zero derivative. The rule is defined with
-    symbolic zeros, which tell it whether ``aux`` is differentiated; a gradient
-    with respect to the state alone runs the adjoint kernels only.
+    respect to those fields alone (``kernel_parameters_cotangent``), and
+    without ``aux_backward`` the differentiation raises instead of returning a
+    zero derivative. The rule is defined with symbolic zeros, which tell it
+    what is differentiated; a gradient with respect to the state (or to
+    parameters no kernel reads) runs the adjoint kernels only.
 
     NOTE: ``jax.custom_vjp`` supports reverse mode only; ``jax.jvp`` /
     forward-mode AD on this boundary raises. For forward mode use
@@ -1339,7 +1388,8 @@ def pallas_vjp_call(state, aux, *, pallas_forward, pallas_backward, aux_backward
         return pallas_forward(state_argument, aux_argument)
 
     def forward_with_residuals(state_argument, aux_argument):
-        aux_perturbed = any(leaf.perturbed for leaf in jax.tree_util.tree_leaves(aux_argument))
+        # Only what the kernels read counts (``KERNEL_PARAMETER_FIELDS`` of the simulation parameters).
+        aux_perturbed = kernel_parameters_perturbed(aux_argument)
         state_argument = custom_vjp_primal_tree_values(state_argument)
         aux_argument = custom_vjp_primal_tree_values(aux_argument)
         if aux_perturbed and aux_backward is None:

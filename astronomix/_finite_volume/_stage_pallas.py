@@ -91,7 +91,9 @@ from astronomix._pallas_helpers import (
     _shard_cells,
     _shifted_index,
     _tiling_grid,
+    KERNEL_PARAMETER_FIELDS,
     diffable_pallas_call_n,
+    kernel_parameters_perturbed,
     pl,
 )
 
@@ -1149,9 +1151,10 @@ def _native_parameter_cotangents(
     registered_variables: RegisteredVariables,
 ):
     """
-    The cotangents of ``gamma`` and of the simulation parameters (floors,
-    barotropic law) of a stage, through the VJP of the native stage with
-    respect to them alone (the state and the other inputs are constants here).
+    The cotangents of ``gamma`` and of the simulation parameters the stage
+    reads (``KERNEL_PARAMETER_FIELDS``: the floors, the barotropic law), through
+    the VJP of the native stage with respect to them alone (the state and the
+    other inputs are constants here; the other fields get zero cotangents).
     The adjoint kernels do not carry these derivatives; this path runs only
     when one of them is differentiated.
 
@@ -1192,8 +1195,16 @@ def _native_parameter_cotangents(
             correction_mask=correction_mask,
         )[0]
 
-    _, parameters_vjp = jax.vjp(native_stage, gamma, params)
-    return parameters_vjp(output_cotangent)
+    # Only the fields the stage reads (``KERNEL_PARAMETER_FIELDS``): the others get zero cotangents.
+    constants = {field: getattr(params, field) for field in KERNEL_PARAMETER_FIELDS}
+    _, parameters_vjp = jax.vjp(
+        lambda adiabatic_index, values: native_stage(adiabatic_index, params._replace(**values)),
+        gamma,
+        constants,
+    )
+    gamma_bar, constants_bar = parameters_vjp(output_cotangent)
+    params_bar = type(params)(**{field: constants_bar.get(field) for field in params._fields})
+    return gamma_bar, params_bar
 
 
 def _stage_with_adjoint_kernels(
@@ -1244,7 +1255,7 @@ def _stage_with_adjoint_kernels(
         # With symbolic zeros every leaf arrives with its ``perturbed`` bit: whether gamma or a parameter carries a
         # derivative decides whether the backward needs the native stage.
         gamma_perturbed = differentiable[5].perturbed
-        parameters_perturbed = any(leaf.perturbed for leaf in jax.tree_util.tree_leaves(simulation_params))
+        parameters_perturbed = kernel_parameters_perturbed(simulation_params)
         differentiable = custom_vjp_primal_tree_values(differentiable)
         simulation_params = custom_vjp_primal_tree_values(simulation_params)
         primitive_state, correction_mask = forward(stage_inputs(differentiable, simulation_params))
