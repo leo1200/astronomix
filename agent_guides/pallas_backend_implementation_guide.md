@@ -829,7 +829,7 @@ Performance and validation against AthenaPK:
 than AthenaPK per step from 33.6 M down to 8 k cells, 3.1× time to solution
 at N=128 with identical L1 errors).
 
-### 4.8 FV VL2 adjoint kernels (`BackendConfig.pallas_adjoint`) — DONE
+### 4.8 VL2-FV adjoint kernels (`BackendConfig.pallas_adjoint`) — DONE
 
 `_finite_volume/_stage_adjoint_pallas.py`. The transposed native tangent of a
 stage is memory bound (some 100–200 XLA kernels per step over whole
@@ -862,9 +862,21 @@ variants that evaluate the LLF fluxes as well run under a `lax.cond` on
 extended by edge copies (the output cotangent is zero outside the interior, so
 faces between non-interior cells get zero cotangents) instead of a second
 kernel family; (5) a `jnp.where` of two bare literals inside a custom_jvp rule
-that a kernel differentiates must have typed arms (the f64 Triton lowering).
+that a kernel differentiates must have typed arms (the f64 Triton lowering);
+(6) the physical constants (gamma, the floors, the barotropic law) are not in
+the kernels. The `custom_vjp` is defined with `symbolic_zeros=True`, so its
+forward rule sees which inputs are perturbed: a gradient with respect to the
+state runs the kernels only, and only when gamma or `params` are
+differentiated does the backward add their cotangents from the VJP of the
+native stage with respect to them alone (`_native_parameter_cotangents`). A
+zero cotangent there would be a silent, plausible-looking wrong gradient (the
+parameters also act outside the stage). The Riemann-flux scheme does the same
+through `pallas_vjp_call(..., aux_backward=...)`; the WENO adjoint kernels,
+which have no such path, raise.
 On a device mesh every kernel runs through `_pallas_call_sharded` with its own
-input halos.
+input halos; the kernels resolve their own block (the configured one where it
+tiles the cells they write, else the default), since in the ghost-cell layout
+they tile the extended padded grid, not the forward kernel's interior.
 
 Measured on a GH200 (float32, `ATHENAPK_VL2` MHD, one step's gradient):
 

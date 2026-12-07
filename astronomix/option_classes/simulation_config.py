@@ -523,13 +523,24 @@ class BackendConfig(NamedTuple):
     #: stage then runs per axis instead of on padded shards. With
     #: ``FDSolverConfig.ad_smooth_sibling`` (MHD form) the adjoint kernels are
     #: those of the sibling's flux, behind the forward kernels of the
-    #: configured scheme.
-    #: Opt-in, because it differentiates with respect to the state
-    #: (and the dual-energy ``g`` and the MHD inflow reference) only: the
-    #: physical constants in ``params`` get a ZERO cotangent through the flux,
-    #: and forward-mode AD (``jax.jvp``) through a BACKWARDS configuration then
-    #: raises. A sharded run needs at least the block-rounded 5-cell halo per
-    #: shard along every flux axis that is split.
+    #: configured scheme. The same for the stage of the finite-volume scheme
+    #: (VL2-FV, ``time_integrator = VL2`` or ``RK2_SSP`` on the fused stage
+    #: kernel): cell, face and gather kernels per stage
+    #: (``_finite_volume/_stage_adjoint_pallas.py``), with the cotangents of
+    #: the stage state, the base state, the time step, the cleaning speed and
+    #: the psi damping (not with ``glm_extended_source``, where the native
+    #: tangent stays).
+    #: The adjoint kernels differentiate with respect to the state (and the
+    #: dual-energy ``g`` and the MHD inflow reference); the physical constants
+    #: in ``params`` (gamma, the floors, the barotropic law) are not in them.
+    #: When a differentiation asks for a derivative with respect to ``params``,
+    #: the Riemann-flux scheme and VL2-FV take that part from the VJP of their
+    #: native form with respect to ``params`` alone (slower, only then), and
+    #: the WENO fluxes raise (differentiate with ``pallas_adjoint=False``).
+    #: Opt-in, because forward-mode AD (``jax.jvp``) through a BACKWARDS
+    #: configuration with the adjoint kernels raises. A sharded run needs at
+    #: least the block-rounded 5-cell halo per shard along every flux axis
+    #: that is split.
     pallas_adjoint: bool = False
 
 
