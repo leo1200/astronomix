@@ -43,7 +43,13 @@ extended by edge copies to extents a block tiles: the stage's output cotangent
 is zero outside the interior (the boundary handler overwrites those cells
 after the stage), so every face between two cells outside the interior gets a
 zero cotangent and the periodic kernels give the cotangents of the interior
-and of the ghost cells the stage reads.
+and of the ghost cells the stage reads. That holds for open, reflective,
+periodic and fixed boundaries; a boundary that leaves ghost cells as the stage
+wrote them (``MHD_JET_BOUNDARY`` outside the nozzle, a periodic boundary on one
+side only) has undefined ghost cells after the forward predictor as well. In
+this layout the kernels skip cells, faces and reconstructions whose cotangents
+are zero, so that values the stage does not read (the corner ghost cells) need
+not be finite.
 """
 
 # general
@@ -744,8 +750,10 @@ def _gather_adjoint_pallas(
     name = f"fv_stage_adjoint_gather_axis_{axis}_reconstruction_{reconstruction}" + ("_corrected" if has_mask else "")
     # A cell reads the cells j - 2 ... j + 2 and the faces j - 2 ... j + 1 (donor cell: j - 1, j), the mask at
     # j - 2 ... j + 2, and its own accumulated cotangent.
+    # The donor-cell gather does not read the stage state (no reconstruction to differentiate).
     face_reach = 1 if reconstruction == DONOR_CELL else 2
-    input_halos = [_axis_halo(face_reach, axis, ndim), _axis_halo(face_reach, axis, ndim)]
+    stage_reach = 0 if reconstruction == DONOR_CELL else 2
+    input_halos = [_axis_halo(stage_reach, axis, ndim), _axis_halo(face_reach, axis, ndim)]
     input_halos += [_axis_halo(2, axis, ndim)] if has_mask else []
     input_halos += [(0,) * ndim] if has_accumulator else []
     return _sharded_adjoint_call(build, array_inputs, (), input_halos, 1, config)
