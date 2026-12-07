@@ -7,23 +7,50 @@ through f_prox, so a collapse can leave several partly active seeds where
 the checks of Federrath et al. (2010) form one sink. Once per time step, at
 the end of the formation, seed j gives seed i the fraction
 
-    μ_ij = K(|y_i − y_j| − ℓ Δx) step_δ(1 − a_j / a_i)
+    μ_ij = K(|y_i − y_j| − ℓ Δx) step_δ(1 − b_ij a_j / a_i)
 
 of its mass and momentum, with K the radial weight of f_prox and δ the
 merging width: only a less active seed gives, so two seeds of activation 1
-never merge, and seeds merge within the reach of f_prox. Seed j
-gives F_j = 1 − Π_i (1 − μ_ij) in all, shared among its receivers in
+in different home cells never merge, and seeds merge within the reach of
+f_prox. Seeds of one home cell merge by their order alone, with K = 1
+wherever they are, since their checks are all read at the cell centre: a
+newborn of a cell whose earlier seed has drifted out of reach still gives
+itself to that seed. b_ij is 1 between seeds of different home cells. Within a home cell
+the earlier seed counts as 1 / (1 − δ) times as active, b_ij = 1 − δ where
+i is the earlier seed and 1 / (1 − δ) where it is the later one: a later
+seed gives everything to the earlier one at equal activations, and the
+earlier one gives to the later one only below (1 − δ) times its activation,
+so that seeds of one cell, which read the same checks, do not stay tied.
+Seed j gives F_j = 1 − Π_i (1 − μ_ij) in all, shared among its receivers in
 proportion to μ_ij, and keeps (1 − F_j) of its mass, momentum, activation
 and claim on its home cell; a seed that gives everything leaves its slot
-empty. A seed that gives everything takes nothing in, so that no mass is
-left in an empty slot. The receivers keep their activations, so the
-activation of a group of merged seeds is that of its most active seed.
+empty. What a seed takes in is scaled by 1 − step_½(F_i − ½), all of it
+while it gives at most half of itself and nothing once it gives everything,
+so that no mass is left in an empty slot, while a seed that gives a small
+part of itself at a rate still takes in a newborn of its cell whole. The
+receivers keep their activations, so the
+activation of a group of merged seeds is that of its most active seed, or
+within a home cell at most a factor 1 − δ below it.
 
 Each receiver moves to the centre of mass of what it keeps and what it
 takes in, with the mass ε ρ_res ΔV added to its own as in the accretion, and
 its velocity is that of the total momentum; mass and momentum are conserved.
 
-At the hard limit every activation is 0 or 1, so no seed merges.
+μ is the fraction a seed gives per step under a per-step rule. With an
+activation time τ > 0, seed j gives at the rate μ_ij per τ instead,
+1 − exp(−(Δt / τ_j) μ_ij) in a step, with τ_j read at the donor, so that
+what a donor gives over a time does not depend on the number of steps, and
+no seed gives everything within one step: a newborn next to a more active
+seed loses at most a fraction Δt / τ of its activation per step while its
+activation rises by Δt / τ, so it can still overtake that seed if its weight
+is higher. A donor whose activation would fall below ``EMPTIED_ACTIVATION``
+gives everything, so that its slot is freed. Seeds of one home cell keep the
+per-step fractions: a seed born at a cell whose earlier seed has given part
+of itself away gives everything to it in its birth call, as it reads the
+same checks and holds no mass yet, so a cell holds no pile of such seeds
+while its earlier seed gives itself away at a rate.
+
+At the hard limit every activation is 0 or 1 and δ = 0, so no seed merges.
 """
 
 # jax
@@ -43,19 +70,33 @@ from astronomix._modules._sink_particles._sink_particle_smoothing import (
 )
 
 
+#: At a rate, a donor whose activation would fall below this gives everything
+#: and leaves its slot, since a fraction at a rate never reaches 1. The mass
+#: it then hands over at once is this fraction of its activation before it
+#: started to give, times its mass then.
+EMPTIED_ACTIVATION = 1e-6
+
+
 def _merge_fractions(
     distance_squared: jax.Array,
     activation: jax.Array,
+    is_same_home: jax.Array,
+    generation: jax.Array,
     config: SimulationConfig,
 ) -> jax.Array:
     """
-    The fraction μ_ij = K(|y_i − y_j| − ℓ Δx) step_δ(1 − a_j / a_i) of seed j
-    that merges into seed i in one step, between active seeds.
+    The fraction μ_ij = K(|y_i − y_j| − ℓ Δx) step_δ(1 − b_ij a_j / a_i) of
+    seed j that merges into seed i in one step under the per-step rule,
+    between active seeds, with b_ij the order within a home cell and K = 1
+    within a home cell.
 
     Args:
         distance_squared: The squared distance between every two slots,
             shape (num_slots, num_slots).
         activation: The activation of every slot, shape (num_slots,).
+        is_same_home: Whether two slots have the same home cell, shape
+            (num_slots, num_slots).
+        generation: The generation of every slot, shape (num_slots,).
         config: The simulation configuration.
 
     Returns:
@@ -77,11 +118,21 @@ def _merge_fractions(
         accretion_radius + spatial_width,
         spatial_width,
     )
-    order = _smooth_step(
-        1.0 - _safe_divide(activation[None, :], activation[:, None]),
-        sink_particle_config.merging_width,
+    merging_width = sink_particle_config.merging_width
+    bias = jnp.where(
+        is_same_home & (generation[:, None] < generation[None, :]),
+        1.0 - merging_width,
+        jnp.where(
+            is_same_home & (generation[:, None] > generation[None, :]),
+            1.0 / (1.0 - merging_width),
+            1.0,
+        ),
     )
-    return jnp.where(is_pair, reach * order, 0.0)
+    order = _smooth_step(
+        1.0 - bias * _safe_divide(activation[None, :], activation[:, None]),
+        merging_width,
+    )
+    return jnp.where(is_pair, jnp.where(is_same_home, 1.0, reach) * order, 0.0)
 
 
 def _given_fraction(merge_fraction: jax.Array) -> jax.Array:
@@ -116,6 +167,7 @@ def _merge_seeds(
     sink_particles: SinkParticles,
     separation: jax.Array,
     density_threshold: jax.Array,
+    step_over_activation_time,
     config: SimulationConfig,
 ) -> SinkParticles:
     """
@@ -127,6 +179,8 @@ def _merge_seeds(
             periodic copy, shape (num_slots, num_slots, 3), i along the first
             axis.
         density_threshold: ρ_res at every slot, shape (num_slots,).
+        step_over_activation_time: Δt / τ at every slot, shape
+            (num_slots,), or ``None`` for the per-step fractions μ.
         config: The simulation configuration.
 
     Returns:
@@ -137,13 +191,35 @@ def _merge_seeds(
     mass = sink_particles.mass
     velocity = sink_particles.velocity
 
+    home_cell = sink_particles.home_cell
+    is_same_home = jnp.all(home_cell[:, None, :] == home_cell[None, :, :], axis=-1)
     merge_fraction = _merge_fractions(
         jnp.sum(separation**2, axis=-1),
         activation,
+        is_same_home,
+        sink_particles.generation,
         config,
     )
-    merge_fraction = merge_fraction * (1.0 - _given_fraction(merge_fraction))[:, None]
-    given_fraction = _given_fraction(merge_fraction)
+    if step_over_activation_time is not None:
+        merge_fraction = jnp.where(
+            is_same_home,
+            merge_fraction,
+            -jnp.expm1(-step_over_activation_time[None, :] * merge_fraction),
+        )
+    def given(merge_fraction):
+        """F of each seed; at a rate, a donor left below
+        ``EMPTIED_ACTIVATION`` gives everything."""
+        given_fraction = _given_fraction(merge_fraction)
+        if step_over_activation_time is None:
+            return given_fraction
+        return jnp.where(
+            (given_fraction > 0.0) & ((1.0 - given_fraction) * activation < EMPTIED_ACTIVATION),
+            1.0,
+            given_fraction,
+        )
+
+    merge_fraction = merge_fraction * (1.0 - _smooth_step(given(merge_fraction) - 0.5, 0.5))[:, None]
+    given_fraction = given(merge_fraction)
     given_mass = (
         given_fraction[None, :]
         * _safe_divide(merge_fraction, jnp.sum(merge_fraction, axis=0)[None, :])

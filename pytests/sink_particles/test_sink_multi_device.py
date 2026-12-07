@@ -319,6 +319,7 @@ def _check_no_full_grid_all_gather():
             config,
             params,
             registered_variables,
+            LONG_TIME_STEP,
         ).compile()
         programs["sink acceleration"] = accelerate.lower(
             primitive_state,

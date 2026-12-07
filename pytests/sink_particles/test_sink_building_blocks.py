@@ -23,6 +23,7 @@ from astronomix.option_classes.simulation_config import BoundarySettings
 from astronomix._modules._sink_particles._sink_particle_dynamics import _tsc_offsets
 from astronomix._modules._sink_particles._sink_particle_smoothing import (
     _cell_weights,
+    _fraction_at_rate,
     _point_mass_potential,
     _radial_weight,
     _safe_divide,
@@ -297,6 +298,81 @@ def test_radial_weight_has_finite_gradient_at_zero_distance(width):
 
 # -------------------------------------------------------------
 # ====================== ↑ Radial weight ↑ ====================
+# -------------------------------------------------------------
+
+# -------------------------------------------------------------
+# =================== ↓ Fraction at a rate ↓ ==================
+# -------------------------------------------------------------
+
+#: Per-step fractions f, from 0 to 1, with values close to 1.
+RATE_FRACTIONS = np.array([0.0, 1e-6, 0.01, 0.3, 0.5, 0.9, 0.999, 1.0 - 1e-9, 1.0])
+
+#: Steps over the time of the rate, x = Δt / τ.
+RATE_STEPS = (1e-3, 0.026, 0.1, 1.0, 10.0)
+
+
+@pytest.mark.parametrize("step_over_time", RATE_STEPS)
+def test_fraction_at_rate_takes_the_same_over_any_split_of_the_step(step_over_time):
+    """n steps of x / n take what one step of x takes:
+    1 − F(f, x) = (1 − F(f, x / n))ⁿ, for n = 2, 4 and 16.
+
+    Args:
+        step_over_time: x = Δt / τ.
+    """
+    fractions = jnp.asarray(RATE_FRACTIONS)
+    remaining = 1.0 - _fraction_at_rate(fractions, step_over_time)
+    for num_steps in (2, 4, 16):
+        np.testing.assert_allclose(
+            (1.0 - _fraction_at_rate(fractions, step_over_time / num_steps)) ** num_steps,
+            remaining,
+            rtol=1e-12,
+            # Where F is about 1, 1 − F holds only the rounding of F.
+            atol=1e-15,
+            err_msg=f"{num_steps} steps of x / {num_steps} do not take what one step of x = {step_over_time} takes",
+        )
+
+
+def test_fraction_at_rate_is_the_per_step_fraction_times_the_step_for_small_fractions():
+    """F ≈ x f for small f, 0 at f = 0 and 1 at f = 1 for every step."""
+    for step_over_time in RATE_STEPS:
+        fraction = _fraction_at_rate(jnp.asarray(RATE_FRACTIONS), step_over_time)
+        assert fraction[0] == 0.0 and fraction[-1] == 1.0, (
+            f"at x = {step_over_time}, F(0) = {fraction[0]} and F(1) = {fraction[-1]}, not 0 and 1"
+        )
+        np.testing.assert_allclose(
+            fraction[1],
+            step_over_time * RATE_FRACTIONS[1],
+            rtol=1e-5,
+            err_msg=f"at x = {step_over_time}, F(10⁻⁶) is not about x × 10⁻⁶",
+        )
+
+
+def test_fraction_at_rate_has_finite_derivatives_up_to_one():
+    """The derivative of F with respect to f is finite for f up to 1, 0 at
+    f = 1, and agrees with a central finite difference below 1."""
+    derivative = jax.vmap(jax.grad(_fraction_at_rate), in_axes=(0, None))
+    for step_over_time in RATE_STEPS:
+        slopes = derivative(jnp.asarray(RATE_FRACTIONS), step_over_time)
+        assert jnp.all(jnp.isfinite(slopes)), (
+            f"at x = {step_over_time} the derivative is not finite: {slopes}"
+        )
+        assert slopes[-1] == 0.0, f"at x = {step_over_time} the derivative at f = 1 is {slopes[-1]}"
+        for fraction in (0.3, 0.5, 0.9):
+            step = 1e-7
+            finite_difference = (
+                _fraction_at_rate(fraction + step, step_over_time)
+                - _fraction_at_rate(fraction - step, step_over_time)
+            ) / (2.0 * step)
+            np.testing.assert_allclose(
+                jax.grad(_fraction_at_rate)(fraction, step_over_time),
+                finite_difference,
+                rtol=1e-6,
+                err_msg=f"at x = {step_over_time}, f = {fraction}: jax.grad disagrees with a finite difference",
+            )
+
+
+# -------------------------------------------------------------
+# =================== ↑ Fraction at a rate ↑ ==================
 # -------------------------------------------------------------
 
 # -------------------------------------------------------------

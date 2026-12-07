@@ -2,8 +2,8 @@
 Building blocks of the smooth sink formation and accretion: a smooth step for
 the checks, a soft minimum and maximum, the radial weight of the accretion
 radius, the cell weights that read a cell quantity at a sink, the point-mass
-potential of the bound check, and a division guarded against a zero
-denominator.
+potential of the bound check, the fraction taken over a step at a rate in
+time, and a division guarded against a zero denominator.
 
 Each block has a width or a sharpness, a static configuration value. Its
 formula divides by the width, so the hard case (width 0, sharpness ∞) is a
@@ -175,6 +175,28 @@ def _radial_weight(
     if width == 0.0:
         return (distance <= accretion_radius).astype(jnp.result_type(distance))
     return _smooth_step(accretion_radius - distance, width)
+
+
+def _fraction_at_rate(fraction: jax.Array, step_over_time: jax.Array) -> jax.Array:
+    """
+    The fraction F = 1 − exp(−x f / (1 − f)) that a process of rate
+    f / (1 − f) per time τ takes over a step Δt, with x = Δt / τ.
+
+    F ≈ x f for small f, and F = 1 at f = 1 for every step, so a process that
+    takes everything at once still does. n steps of x / n take what one step
+    of x takes, 1 − F(f, x) = (1 − F(f, x / n))ⁿ. As f → 1, F rises to 1
+    with every derivative going to 0.
+
+    Args:
+        fraction: f, in [0, 1].
+        step_over_time: x = Δt / τ ≥ 0, broadcast against ``fraction``.
+
+    Returns:
+        F, with the broadcast shape.
+    """
+    is_whole = fraction >= 1.0
+    rate = jnp.where(is_whole, 0.0, fraction) / jnp.where(is_whole, 1.0, 1.0 - fraction)
+    return jnp.where(is_whole, 1.0, -jnp.expm1(-step_over_time * rate))
 
 
 @jax.custom_jvp

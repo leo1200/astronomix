@@ -9,7 +9,8 @@ of sink slots, the wrapping of a new sink's position into a periodic box, the
 control volume at an open boundary, and the density threshold of a polytropic
 gas. The tests run at the hard limit of the smooth checks (``HARD_LIMIT``),
 except those of the potential-minimum check, which also run with the default
-widths.
+widths, and the one of the control volume at cell centres, which holds every
+cell within r_acc at the default widths too.
 """
 
 # ==== GPU selection ====
@@ -510,6 +511,69 @@ def test_potential_minimum_factor_falls_from_the_deepest_cell():
     assert np.all(np.diff(factor[holds_center]) <= 0.0), (
         f"f_φ does not fall away from the centre within r_acc of it: {factor[holds_center]}"
     )
+
+
+def test_checks_at_cell_centres_count_every_cell_within_the_accretion_radius():
+    """With the default widths, the checks at the cell centres around a
+    contracting clump are those with ℓ = 0: the control volume holds every
+    cell within r_acc fully, as in the hard checks, whatever the width of
+    the radial weight. The cells between r_acc − ℓ Δx and r_acc, 48 of the
+    81, hold gas that moves relative to the centre, so a band of the radial
+    weight would change the energies."""
+    state, config, params, registered_variables = _setup()
+    state = _with_linear_velocity(state, registered_variables, (-1.0, 0.5, -0.3))
+    primitive_state = _prepare_padded_state(
+        state.primitive_state,
+        config,
+        params,
+        registered_variables,
+    )
+    cells = _cell_quantities(
+        primitive_state,
+        _empty_sink_particles(config, primitive_state.dtype),
+        config,
+        params,
+        registered_variables,
+    )
+    no_band = config._replace(
+        sink_particle_config=config.sink_particle_config._replace(spatial_width_in_cells=0.0)
+    )
+    assert config.sink_particle_config.spatial_width_in_cells > 0.0, (
+        "the default widths have no band of the radial weight to compare against"
+    )
+
+    center = int(CLUMP_CENTER / CELL_SIZE)
+    interior_cells = np.array(
+        [(center + dx, center + dy, center) for dx in (-2, 0, 1) for dy in (-1, 0, 2)]
+    )
+    cell_centers = jnp.asarray((interior_cells + 0.5) * CELL_SIZE, dtype=primitive_state.dtype)
+
+    def checks_with(checked_config):
+        return _slot_checks(
+            _slot_neighbourhood(cell_centers, primitive_state.shape[1:], checked_config),
+            jnp.zeros(len(interior_cells), dtype=primitive_state.dtype),
+            cell_centers,
+            jnp.zeros_like(cell_centers),
+            cells,
+            checked_config,
+        )
+
+    checks, expected = checks_with(config), checks_with(no_band)
+    for field in (
+        "density_ratio",
+        "converging_velocity",
+        "potential_height",
+        "jeans_ratio",
+        "bound_ratio",
+        "center_of_mass_velocity",
+    ):
+        np.testing.assert_allclose(
+            np.asarray(getattr(checks, field)),
+            np.asarray(getattr(expected, field)),
+            rtol=1e-12,
+            atol=1e-14,
+            err_msg=f"the {field} at the cell centres depends on the width of the radial weight",
+        )
 
 
 def test_error_when_sink_slots_full():

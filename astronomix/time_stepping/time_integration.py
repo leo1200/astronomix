@@ -1145,6 +1145,7 @@ def _integrate_core(
                 config,
                 params,
                 registered_variables,
+                dt,
             )
 
             # Accretion changes interior cells, and the next step can read the

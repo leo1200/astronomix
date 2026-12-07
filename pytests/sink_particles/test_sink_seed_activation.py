@@ -5,7 +5,7 @@ of ``_form_sink_particles`` each.
 
 In this clump the Jeans check decides whether the centre forms a sink: the
 density check already passes at a peak density of ρ_res (overdensity ≈ 128),
-the Jeans check only from about twice that. Below the Jeans threshold no seed
+the Jeans check only from about 2.5 times that. Below the Jeans threshold no seed
 is active and every activation is exactly 0; above it, one seed at the
 centre has an activation that rises continuously from 0 to 1 across the band
 of the Jeans factor, and inside the band ``jax.grad`` of that activation
@@ -58,16 +58,16 @@ from _sink_helpers import (
 pytestmark = pytest.mark.x64
 
 #: The scanned peak overdensities: one at 0.9 ρ_res, where no cell passes the
-#: density check, and 21 across the Jeans threshold (overdensity ≈ 265) and
-#: the band of the Jeans factor (up to ≈ 286).
+#: density check, and 21 across the Jeans threshold (overdensity ≈ 320) and
+#: the band of the Jeans factor (up to ≈ 351).
 LOWEST_PEAK_OVERDENSITY_IN_DENSITY_THRESHOLDS = 0.9
-JEANS_SCAN = tuple(np.linspace(250.0, 300.0, 21))
+JEANS_SCAN = tuple(np.linspace(300.0, 370.0, 21))
 
 #: The cell at the clump centre.
 CENTER_CELL = (NUM_CELLS // 2,) * 3
 
 #: The largest change of the activation between neighbouring scan points
-#: (2.5 apart in overdensity): the Jeans factor rises by at most about 0.2
+#: (3.5 apart in overdensity): the Jeans factor rises by at most about 0.17
 #: there, while a hard check would jump from 0 to 1.
 LARGEST_ACTIVATION_STEP = 0.3
 

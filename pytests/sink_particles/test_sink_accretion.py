@@ -32,6 +32,7 @@ from _sink_helpers import (
     CELL_SIZE,
     CLUMP_CENTER,
     HARD_LIMIT,
+    LONG_TIME_STEP,
     SETTINGS,
     _density_threshold,
     _gas_mass_and_momentum,
@@ -388,6 +389,7 @@ def test_polytropic_accretion_leaves_cells_at_resolved_density():
             config,
             params,
             registered_variables,
+            LONG_TIME_STEP,
         )
 
     density_index = registered_variables.density_index

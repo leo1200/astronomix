@@ -212,6 +212,7 @@ def _update_sinks_once(
         config,
         params,
         registered_variables,
+        time_step,
     )
 
 

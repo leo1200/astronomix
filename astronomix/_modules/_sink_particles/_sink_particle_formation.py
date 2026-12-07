@@ -30,15 +30,15 @@ each exactly 0 where its hard check fails, with f_s the product of the
 other factors, the seed's own weight, S(a) = 3a² − 2a³ the smooth step of an
 activation, flat at 0 and 1, and δ the merging width. A neighbour holds a
 seed back fully when its activation is at least the seed's own weight, and not at all below (1 − δ) times it, where it merges into the seed
-in the same call. The checks see the gas plus the seed's own mass and
+once the seed is the more active. The checks see the gas plus the seed's own mass and
 momentum, spread over its 27 TSC cells as in the potential, so that the
 gas a seed accretes still counts for its own checks, as if it had not
 taken it, and its accretion and motion barely change its weight; an
 inactive seed has no mass and sees the gas alone. A cell quantity is read
 at x_c(s) with the cell weights h, and the control volume holds this matter
-within r_acc of x_c(s) with the radial weights K, and its gravitational
-energy is measured from the soft maximum of the potential at the
-temperature ω c_s². Only the deepest cell of a control volume passes the potential-minimum check fully;
+in every cell within r_acc of x_c(s), as in the hard checks, and its
+gravitational energy is measured from the soft maximum of the potential at
+the temperature ω c_s². Only the deepest cell of a control volume passes the potential-minimum check fully;
 f_φ falls to 0 over ω c_s² above it. The potential φ is that of the gas, of
 the seeds and of
 any external field. All activations are updated together, with those of the
@@ -54,8 +54,8 @@ them. A cell leaving or entering the list has w = 0, so the list changes no
 result unless it is full.
 
 After the activations and the new seeds, every seed merges into the more
-active seeds within its reach (``_sink_particle_merging.py``), giving up its
-claim on its home cell with what it gives.
+active seeds within its reach (``_sink_particle_merging.py``), at a rate in
+time, giving up its claim on its home cell with what it gives.
 
 With every width at its hard limit (ω = ℓ = δ = τ = 0), each factor is a
 hard check of Federrath et al. (2010), a seed becomes a full sink in the
@@ -545,11 +545,15 @@ def _slot_checks(
     the velocity (ρ v + ρ_own v_s) / (ρ + ρ_own), and the own mass has the
     sound speed of the cell. The potential holds every seed already. A cell
     quantity q is read at the point as Σ h q / Σ h. The control volume holds
-    this matter within r_acc, each cell with the mass M = K (ρ + ρ_own) ΔV;
-    its gravitational energy is measured from the soft maximum of the
-    potential, at the temperature ω c_s² with c_s² read at the point. The
-    potential height is measured from the lowest potential of the cells with
-    K > 0.
+    this matter in every cell within r_acc, as in the hard checks, each cell
+    with the mass M = (ρ + ρ_own) ΔV; its gravitational energy is measured
+    from the soft maximum of the potential, at the temperature ω c_s² with
+    c_s² read at the point. The potential height is measured from the lowest
+    potential of the control volume.
+
+    The points are cell centres, where every cell of the neighbourhood is at
+    a fixed distance, so the control volume needs no band of the radial
+    weight.
 
     Args:
         neighbourhood: The cells around the point of each seed.
@@ -567,7 +571,15 @@ def _slot_checks(
     cell_volume = config.grid_spacing**3
     grid_shape = cells.density.shape
     cell_indices = neighbourhood.cell_indices
-    radial_weight = neighbourhood.radial_weight
+    radial_weight = jnp.where(
+        neighbourhood.is_real_cell,
+        _radial_weight(
+            neighbourhood.distance_squared,
+            config.sink_particle_config.accretion_radius_in_cells * config.grid_spacing,
+            0.0,
+        ),
+        0.0,
+    )
     cell_coordinates = jnp.stack(cell_indices, axis=-1) - config.num_ghost_cells
 
     def read(values):
@@ -757,8 +769,8 @@ def _proximity_factor(
     own weight of the seed it is computed for and δ the merging width. A
     neighbour holds a seed back by S(a') when its activation is at least the
     seed's own weight, and not at all below (1 − δ) times it, where it merges into the
-    seed in the same call; a seed is then not held back by a seed it takes
-    in. A neighbour of activation 1 holds back every seed within r_acc
+    seed once the seed is the more active; a seed is then not held back by a
+    seed it takes in. A neighbour of activation 1 holds back every seed within r_acc
     fully.
 
     Args:
@@ -865,16 +877,37 @@ def _raised_activation(
     Returns:
         The new activation, with the shape of ``activation``.
     """
-    activation_time = config.sink_particle_config.activation_time
-    if activation_time == 0.0:
+    if config.sink_particle_config.activation_time == 0.0:
         return jnp.maximum(activation, weight)
+    largest_rise = _step_over_activation_time(density_threshold, time_step, config, params)
+    return activation + jnp.minimum(jnp.maximum(weight - activation, 0.0), largest_rise)
+
+
+def _step_over_activation_time(
+    density_threshold: jax.Array,
+    time_step: jax.Array,
+    config: SimulationConfig,
+    params: SimulationParams,
+) -> jax.Array:
+    """
+    Δt / τ, with τ = κ (3π / (32 G ρ_res))^½ the activation time, for an
+    activation time κ > 0 in free-fall times at the density threshold.
+
+    Args:
+        density_threshold: ρ_res at each seed.
+        time_step: The time step Δt.
+        config: The simulation configuration.
+        params: The simulation parameters.
+
+    Returns:
+        Δt / τ, with the shape of ``density_threshold``.
+    """
     # 1 / t_ff = (32 G ρ_res / (3π))^½, 0 where ρ_res = 0, with a finite
     # derivative there.
     inverse_free_fall_time = _safe_distance(
         32.0 * params.gravitational_constant * density_threshold / (3.0 * jnp.pi)
     )
-    largest_rise = time_step * inverse_free_fall_time / activation_time
-    return activation + jnp.minimum(jnp.maximum(weight - activation, 0.0), largest_rise)
+    return time_step * inverse_free_fall_time / config.sink_particle_config.activation_time
 
 
 # -------------------------------------------------------------
@@ -1116,8 +1149,9 @@ def _form_sink_particles(
     own mass and momentum, and its activation rises towards w by at most
     Δt / τ (``_raised_activation``). An inactive seed sits at the centre of
     its cell with no mass. When its weight is above 0 it takes the next free
-    slot, with activation min(w, Δt / τ), its cell as home cell, the number of active
-    seeds of that home cell as generation, its whole claim on that cell, and
+    slot, with activation min(w, Δt / τ), its cell as home cell, the generation
+    one above the highest generation of the active seeds of that home cell
+    (0 if there are none) as generation, its whole claim on that cell, and
     the centre-of-mass velocity of its control volume (Eq. 12). It gets its
     mass from the merging and from the accretion step that follows. All
     weights use the activations the seeds had before this call.
@@ -1344,7 +1378,11 @@ def _form_sink_particles(
             mode="drop",
         ),
         generation=generation.at[slot].set(
-            jnp.sum(is_seed_of_cell, axis=-1).astype(generation.dtype),
+            jnp.where(
+                jnp.any(is_seed_of_cell, axis=-1),
+                jnp.max(jnp.where(is_seed_of_cell, generation[None, :], -1), axis=-1) + 1,
+                0,
+            ).astype(generation.dtype),
             mode="drop",
         ),
         home_claim=sink_particles.home_claim.at[slot].set(1.0, mode="drop"),
@@ -1382,12 +1420,22 @@ def _form_sink_particles(
     # -------------------------------------------------------------
 
     position = sink_particles.position
+    seed_density_threshold = _read_at_positions(
+        cells.density_threshold,
+        _slot_neighbourhood(position, grid_shape, config),
+    )
+    step_over_activation_time = None
+    if config.sink_particle_config.activation_time > 0.0:
+        step_over_activation_time = _step_over_activation_time(
+            seed_density_threshold,
+            time_step,
+            config,
+            params,
+        )
     return _merge_seeds(
         sink_particles,
         _minimum_image(position[None, :, :] - position[:, None, :], config),
-        _read_at_positions(
-            cells.density_threshold,
-            _slot_neighbourhood(position, grid_shape, config),
-        ),
+        seed_density_threshold,
+        step_over_activation_time,
         config,
     )

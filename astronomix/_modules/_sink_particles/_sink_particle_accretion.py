@@ -11,14 +11,19 @@ threshold. The gas must be bound to the sink and move toward it, except in
 the cell that contains the sink. Each check is a smooth step, and the weight
 of a sink-cell pair is
 
-    g = S(a) K [1 − (1 − b n)(1 − h)],
+    g = A K [1 − (1 − b n)(1 − h)],
 
-with a the activation of the sink, S(a) = 3a² − 2a³ its smooth step, K the
-radial weight, b the bound check, n the radial-velocity check and h the cell
-weight: the bracket is a smooth OR of the motion checks and of the sink
-lying in the cell. Everything a sink takes carries the factor S(a), which is
-flat at a = 0 and a = 1, so that what a weak seed or a nearly full sink
-takes barely depends on its activation. The fraction F = 1 − Π (1 − g) of the excess is
+with A the effect of the activation a of the sink, K the radial weight, b
+the bound check, n the radial-velocity check and h the cell weight: the
+bracket is a smooth OR of the motion checks and of the sink lying in the
+cell. The effect is A = 1 − exp(−(Δt / τ) S / (1 − S)), with
+S(a) = 3a² − 2a³ the smooth step of the activation and τ the activation
+time (``_fraction_at_rate``): a seed takes the excess of a cell at the rate
+S / (1 − S) per τ, so what it takes over a time does not depend on the
+number of steps, and a full sink, S = 1, takes it at once. S is flat at
+a = 0 and a = 1, so that what a weak seed or a nearly full sink takes barely
+depends on its activation. For an activation time of 0, A = S(a) per step.
+The fraction F = 1 − Π (1 − g) of the excess is
 taken from the cell, and shared between the sinks with a softmax of
 sharpness β that favours the sink the gas is most bound to. Mass and linear
 momentum are conserved (Appendix B).
@@ -67,12 +72,14 @@ from astronomix._modules._sink_particles._sink_particle_formation import (
     SlotNeighbourhood,
     _gas_quantities,
     _slot_neighbourhood,
+    _step_over_activation_time,
 )
 from astronomix._modules._sink_particles._sink_particle_helpers import (
     _periodic_box,
     _polytropic_resolved_density,
 )
 from astronomix._modules._sink_particles._sink_particle_smoothing import (
+    _fraction_at_rate,
     _point_mass_potential,
     _safe_divide,
     _smooth_step,
@@ -118,6 +125,7 @@ def _pair_weights(
     sink_particles: SinkParticles,
     neighbourhood: SlotNeighbourhood,
     cells: CellQuantities,
+    activation_effect: jax.Array,
     config: SimulationConfig,
     params: SimulationParams,
 ) -> tuple[jax.Array, jax.Array]:
@@ -138,6 +146,8 @@ def _pair_weights(
         sink_particles: The sink particles.
         neighbourhood: The cells around every slot.
         cells: The cell quantities.
+        activation_effect: The effect A of the activation of every slot,
+            shape (num_slots,).
         config: The simulation configuration.
         params: The simulation parameters.
 
@@ -189,7 +199,7 @@ def _pair_weights(
         check_width,
     )
     weight = (
-        _smooth_step(sink_particles.activation, 1.0)[:, None]
+        activation_effect[:, None]
         * neighbourhood.radial_weight
         * (1.0 - (1.0 - bound * moving_inward) * (1.0 - neighbourhood.cell_weight))
     )
@@ -304,6 +314,7 @@ def _accrete_gas(
     config: SimulationConfig,
     params: SimulationParams,
     registered_variables: RegisteredVariables,
+    time_step: jax.Array,
 ) -> tuple[STATE_TYPE, SinkParticles]:
     """
     Move gas above the density threshold within reach of each active slot
@@ -332,6 +343,7 @@ def _accrete_gas(
         config: The simulation configuration.
         params: The simulation parameters.
         registered_variables: The registered variables.
+        time_step: The time step Δt.
 
     Returns:
         ``(primitive_state, sink_particles)`` after accretion.
@@ -343,15 +355,26 @@ def _accrete_gas(
     grid_shape = density.shape
     neighbourhood = _slot_neighbourhood(sink_particles.position, grid_shape, config)
     cell_indices = neighbourhood.cell_indices
+    slot_density_threshold = jnp.sum(
+        neighbourhood.cell_weight * cells.density_threshold[cell_indices],
+        axis=-1,
+    )
 
     # -------------------------------------------------------------
     # ================== ↓ Accreted masses ↓ ======================
     # -------------------------------------------------------------
 
+    activation_effect = _smooth_step(sink_particles.activation, 1.0)
+    if config.sink_particle_config.activation_time > 0.0:
+        activation_effect = _fraction_at_rate(
+            activation_effect,
+            _step_over_activation_time(slot_density_threshold, time_step, config, params),
+        )
     weight, energy = _pair_weights(
         sink_particles,
         neighbourhood,
         cells,
+        activation_effect,
         config,
         params,
     )
@@ -412,10 +435,6 @@ def _accrete_gas(
     # ==================== ↓ Sink update ↓ ========================
     # -------------------------------------------------------------
 
-    slot_density_threshold = jnp.sum(
-        neighbourhood.cell_weight * cells.density_threshold[cell_indices],
-        axis=-1,
-    )
     position_update_mass = (
         config.sink_particle_config.position_update_mass
         * slot_density_threshold
