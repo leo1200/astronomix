@@ -182,6 +182,39 @@ def _add_explicit_sources(
     return _primitive_from_conserved(conserved_state + increment, gamma, config, params, registered_variables)
 
 
+def _with_ghost_cells_for_sources(
+    primitive_state: STATE_TYPE,
+    config: SimulationConfig,
+    params: SimulationParams,
+    registered_variables: RegisteredVariables,
+) -> STATE_TYPE:
+    """
+    The output of a fused stage kernel without a base state, with its ghost
+    cells filled when explicit sources are added to it next (unchanged
+    otherwise).
+
+    The kernel writes the interior only, and without a base state the ghost
+    cells of its output buffer hold whatever the buffer held.
+    ``_add_explicit_sources`` converts the whole array; the values of the ghost
+    cells never reach the interior (the conversion is pointwise, and the
+    ghost cells are filled again after the sources), but in the reverse mode
+    a non-finite value there turns the zero cotangent of a ghost cell into NaN,
+    which the stencil of a source (viscosity) carries into the interior.
+
+    Args:
+        primitive_state: The output of the stage.
+        config: The simulation configuration.
+        params: The simulation parameters.
+        registered_variables: The registered variables.
+
+    Returns:
+        The output of the stage, its ghost cells filled if sources follow.
+    """
+    if not has_explicit_sources(config):
+        return primitive_state
+    return _update_ghost_cells(primitive_state, config, params, registered_variables)
+
+
 # -------------------------------------------------------------
 # ================== ↑ Explicit sources ↑ =====================
 # -------------------------------------------------------------
@@ -267,6 +300,12 @@ def vl2_step(
             config=config,
             params=params,
             registered_variables=registered_variables,
+        )
+        half_step_primitive_state = _with_ghost_cells_for_sources(
+            half_step_primitive_state,
+            config,
+            params,
+            registered_variables,
         )
         half_step_primitive_state = _add_explicit_sources(
             half_step_primitive_state, primitive_state, 0.5 * dt, *source_arguments
@@ -435,6 +474,7 @@ def _forward_euler_stage(
     )
     if not config.wind_config.trace_wind_density and _fv_stage_pallas_supported(primitive_state, config):
         new_primitive_state = _fv_stage_pallas(primitive_state, base_primitive_state=None, **stage_arguments)
+        new_primitive_state = _with_ghost_cells_for_sources(new_primitive_state, config, params, registered_variables)
     else:
         conserved_state = _conserved_from_primitive(primitive_state, gamma, config, registered_variables)
         new_primitive_state, _ = fv_stage(primitive_state, conserved_state, **stage_arguments)
