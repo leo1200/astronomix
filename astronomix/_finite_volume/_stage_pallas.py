@@ -43,6 +43,7 @@ those kernels share are the kernel building blocks below.
 # jax
 import jax
 import jax.numpy as jnp
+from jax.custom_derivatives import SymbolicZero, custom_vjp_primal_tree_values
 
 # astronomix constants
 from astronomix.option_classes.simulation_config import (
@@ -1133,12 +1134,66 @@ def _fv_stage_adjoint_kernels_selected(
     )
 
 
-def _zero_cotangent(leaf):
-    """A correctly typed zero cotangent (float0 for leaves that are not inexact)."""
-    leaf = jnp.asarray(leaf)
-    if jnp.issubdtype(leaf.dtype, jnp.inexact):
-        return jnp.zeros_like(leaf)
-    return jnp.zeros(leaf.shape, dtype=jax.dtypes.float0)
+def _native_parameter_cotangents(
+    stage_state,
+    base_state,
+    correction_mask,
+    stage_time_step,
+    cleaning_speed,
+    damping_factor,
+    gamma,
+    params: SimulationParams,
+    output_cotangent,
+    reconstruction: int,
+    config: SimulationConfig,
+    registered_variables: RegisteredVariables,
+):
+    """
+    The cotangents of ``gamma`` and of the simulation parameters (floors,
+    barotropic law) of a stage, through the VJP of the native stage with
+    respect to them alone (the state and the other inputs are constants here).
+    The adjoint kernels do not carry these derivatives; this path runs only
+    when one of them is differentiated.
+
+    Args:
+        stage_state: The primitive state the fluxes are computed from.
+        base_state: ``W^n``, or ``None`` when it is the stage state.
+        correction_mask: The final correction mask of the forward, or
+            ``None`` (no corrected face).
+        stage_time_step: The stage's time-step weight ``beta * dt``.
+        cleaning_speed: The GLM cleaning speed.
+        damping_factor: The stage's psi damping factor.
+        gamma: The adiabatic index.
+        params: The simulation parameters.
+        output_cotangent: The cotangent of the stage's result.
+        reconstruction: ``DONOR_CELL`` or ``PIECEWISE_LINEAR``.
+        config: The simulation configuration.
+        registered_variables: The registered variables.
+
+    Returns:
+        The cotangents of ``gamma`` and of ``params``.
+    """
+    if correction_mask is None:
+        # An all-zero mask corrects nothing; without a mask the native stage would run its own correction attempts.
+        correction_mask = jnp.zeros((1,) + stage_state.shape[1:], dtype=stage_state.dtype)
+
+    def native_stage(adiabatic_index, simulation_params):
+        return _native_stage_from_primitive_base(
+            stage_state,
+            stage_state if base_state is None else base_state,
+            stage_time_step,
+            reconstruction,
+            cleaning_speed,
+            damping_factor,
+            adiabatic_index,
+            config,
+            simulation_params,
+            registered_variables,
+            correction_mask=correction_mask,
+        )[0]
+
+    _, parameters_vjp = jax.vjp(native_stage, gamma, params)
+    return parameters_vjp(output_cotangent)
 
 
 def _stage_with_adjoint_kernels(
@@ -1152,8 +1207,15 @@ def _stage_with_adjoint_kernels(
     The stage behind a ``jax.custom_vjp`` whose reverse rule is the adjoint
     kernels. The forward runs the forward kernel (with the flux correction, its
     attempts); the residuals are the inputs and the final correction mask.
-    ``gamma`` and the simulation parameters get zero cotangents (constants of
-    the derivative). Forward-mode differentiation is not available here.
+
+    The adjoint kernels give the cotangents of the stage state, the base state,
+    ``beta dt``, ``c_h`` and the damping factor. ``gamma`` and the simulation
+    parameters (the floors, the barotropic law) take the VJP of the native
+    stage with respect to them alone (``_native_parameter_cotangents``), and
+    only when one of them is differentiated: the rule is defined with symbolic
+    zeros, so it knows which inputs carry a derivative. A gradient with respect
+    to the state alone runs the kernels only. Forward-mode differentiation is
+    not available here (a ``custom_vjp``).
 
     Args:
         inputs: ``(stage state, base state or None, beta dt, c_h, damping
@@ -1179,11 +1241,24 @@ def _stage_with_adjoint_kernels(
         return forward(stage_inputs(differentiable, simulation_params))[0]
 
     def stage_forward(differentiable, simulation_params):
+        # With symbolic zeros every leaf arrives with its ``perturbed`` bit: whether gamma or a parameter carries a
+        # derivative decides whether the backward needs the native stage.
+        gamma_perturbed = differentiable[5].perturbed
+        parameters_perturbed = any(leaf.perturbed for leaf in jax.tree_util.tree_leaves(simulation_params))
+        differentiable = custom_vjp_primal_tree_values(differentiable)
+        simulation_params = custom_vjp_primal_tree_values(simulation_params)
         primitive_state, correction_mask = forward(stage_inputs(differentiable, simulation_params))
-        return primitive_state, (differentiable, simulation_params, correction_mask)
+        # The primals of the parameter derivative, kept only when it is needed (None marks "not differentiated").
+        parameter_primals = None
+        if gamma_perturbed or parameters_perturbed:
+            parameter_primals = (differentiable[5], simulation_params)
+        return primitive_state, (differentiable, simulation_params, correction_mask, parameter_primals)
 
     def stage_backward(residuals, cotangent):
-        differentiable, simulation_params, correction_mask = residuals
+        differentiable, simulation_params, correction_mask, parameter_primals = residuals
+        if type(cotangent) is SymbolicZero:
+            # The result does not reach the differentiated output: no cotangent anywhere.
+            return None, None
         stage_value, base_value, time_step_value, speed_value, damping_value, gamma_value = differentiable
         stage_bar, base_bar, time_step_bar, speed_bar, damping_bar = _fv_stage_vjp_pallas(
             stage_value,
@@ -1199,11 +1274,42 @@ def _stage_with_adjoint_kernels(
             params=simulation_params,
             registered_variables=registered_variables,
         )
-        differentiable_bar = (stage_bar, base_bar, time_step_bar, speed_bar, damping_bar, jnp.zeros_like(gamma_value))
-        return differentiable_bar, jax.tree_util.tree_map(_zero_cotangent, simulation_params)
+        gamma_bar, params_bar = None, None
+        if parameter_primals is not None:
+            gamma_bar, params_bar = _native_parameter_cotangents(
+                stage_value,
+                base_value,
+                correction_mask,
+                time_step_value,
+                speed_value,
+                damping_value,
+                gamma_value,
+                simulation_params,
+                _interior_cotangent(cotangent, config),
+                reconstruction,
+                config,
+                registered_variables,
+            )
+        differentiable_bar = (stage_bar, base_bar, time_step_bar, speed_bar, damping_bar, gamma_bar)
+        return differentiable_bar, params_bar
 
-    stage.defvjp(stage_forward, stage_backward)
+    stage.defvjp(stage_forward, stage_backward, symbolic_zeros=True)
     return stage((stage_state, base_state, *scalars), params)
+
+
+def _interior_cotangent(cotangent, config: SimulationConfig):
+    """
+    The cotangent of a stage's result without its ghost cells: the stage does
+    not define them (the boundary handler fills them after the stage), as the
+    adjoint kernels assume as well.
+    """
+    if config.boundary_handling != GHOST_CELLS:
+        return cotangent
+    num_ghost_cells = config.num_ghost_cells
+    interior = (slice(None),) + tuple(
+        slice(num_ghost_cells, int(extent) - num_ghost_cells) for extent in cotangent.shape[1:]
+    )
+    return jnp.zeros_like(cotangent).at[interior].set(cotangent[interior])
 
 
 # -------------------------------------------------------------
