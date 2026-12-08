@@ -30,15 +30,16 @@ FIG_DIR.mkdir(exist_ok=True)
 
 
 # ---------------------------------------------------------------------------
-# Consistent solver naming / styling shared across all MHD figures, so the
-# finite-difference and finite-volume curves look the same in every panel.
+# The two schemes of the paper, with the legend labels and line colours they
+# carry in every figure: R5-FD is the fifth-order finite-difference scheme with
+# a Riemann solver (preset ``FD_RIEMANN_IDEAL_GAS``, C_cfl = 1.0), VL2-FV the
+# AthenaPK baseline (preset ``ATHENAPK_VL2``).
 # ---------------------------------------------------------------------------
-FD_LABEL = "FD"
-FV_HLL_LABEL = "FV (HLL, minmod)"
-
-FD_COLOR = paper_style.FD_COLOR
-FV_COLOR = paper_style.FV_COLOR
-FV_HLLE_COLOR = paper_style.FV_HLLE_COLOR
+R5FD_LABEL = "R5-FD"
+VL2FV_LABEL = "VL2-FV"
+R5FD_COLOR = "tab:red"
+VL2FV_COLOR = paper_style.FV_COLOR
+REFERENCE_COLOR = paper_style.REFERENCE_COLOR
 
 
 def rerun_requested() -> bool:

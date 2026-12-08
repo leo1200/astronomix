@@ -4,7 +4,8 @@ RIEMANN_FLUX`` with ``mhd=False``), in the configurations of the presets ``FD_RI
 ``FD_RIEMANN_ISOTHERMAL`` (the zero-field form of HLLEM_T).
 
 Checks that the hydrodynamic form is the MHD form without a field (to rounding on a problem that varies along x
-only), the Sod shock tube against the exact solution, the order of a sound wave, the isothermal shock tubes
+only), the Sod shock tube against the exact solution (with the ramped correction weight of the presets and with the
+smoothness switch, ``correction_ramp=False``), the order of a sound wave, the isothermal shock tubes
 against the exact solution, that a stationary shear layer is kept by HLLEM_T and spread by HLL, that strong
 rarefactions, an expansion into near-vacuum and the double blast stay positive in float64 and float32, that more
 ghost cells than the rule of ``finalize_config`` give the same result with open and reflective boundaries, and
@@ -147,13 +148,30 @@ def test_hydrodynamic_form_is_the_mhd_form_without_a_field(equation_of_state):
 # ========================= ideal gas =================================
 
 
-def test_sod_shock_tube_against_the_exact_solution():
-    """Sod's tube at 200 cells, t = 0.2: the L1 errors of the round-11 measurement and no density overshoot."""
+#: Bounds on the extrema of the density in Sod's tube (overshoot above 1, undershoot below 0.125). The smoothness
+#: switch keeps the density within the initial range to 1e-10 (measured, float64, 200 cells, t = 0.2: overshoot
+#: 1.654e-13, undershoot 7.665e-14). The ramped correction weight, the standard, keeps the full fifth-order
+#: correction where its sensor sees smooth flow, also at the kink at the head of the rarefaction and in the
+#: pre-shock state next to the shock, and leaves small extrema there: measured an overshoot of 4.195e-07
+#: (density.max() = 1.000000419495339) and an undershoot of 2.199e-04 (0.18 % of the pre-shock density). Its
+#: bounds are those values with a margin of a factor 2.4 and 2.3: rounding cannot reach them, a change of the
+#: scheme that doubles the extrema does.
+SOD_EXTREMA_BOUNDS = {"switch": (1e-10, 1e-10), "ramp": (1e-6, 5e-4)}
+
+
+@pytest.mark.parametrize("weight", ["ramp", "switch"])
+def test_sod_shock_tube_against_the_exact_solution(weight):
+    """
+    Sod's tube at 200 cells, t = 0.2: the L1 errors of the round-11 measurement and the density extrema
+    (``SOD_EXTREMA_BOUNDS``), with the ramped correction weight (the standard) and with the smoothness switch.
+    """
     x = _centres(200)
     left = x < 0.5
     fields = dict(density=np.where(left, 1.0, 0.125), velocity_x=np.zeros(200), gas_pressure=np.where(left, 1.0, 0.1))
+    solver = FD_RIEMANN_IDEAL_GAS._replace(correction_ramp=weight == "ramp")
     final, registered_variables = _run(
-        _config(1, 200, OPEN_BOUNDARY), fields, SimulationParams(C_cfl=1.0, t_end=0.2, gamma=5.0 / 3.0)
+        _config(1, 200, OPEN_BOUNDARY, solver_config=solver), fields,
+        SimulationParams(C_cfl=1.0, t_end=0.2, gamma=5.0 / 3.0),
     )
     exact = _exact_riemann_ideal_gas(
         rho_L=1.0, u_L=0.0, p_L=1.0, rho_R=0.125, u_R=0.0, p_R=0.1, gamma=5.0 / 3.0, x=jnp.asarray(x), t=0.2, x0=0.5
@@ -161,10 +179,13 @@ def test_sod_shock_tube_against_the_exact_solution():
     variables = registered_variables
     rows = (variables.density_index, variables.velocity_index, variables.pressure_index)
     errors = [np.mean(np.abs(final[row] - np.asarray(value))) for row, value in zip(rows, exact)]
-    # measured 2.724e-03, 3.498e-03, 1.704e-03
+    # measured with the switch 2.724e-03, 3.498e-03, 1.704e-03, with the ramp 2.553e-03, 3.503e-03, 1.691e-03
+    print(f"{weight}: L1 errors {errors[0]:.4e} {errors[1]:.4e} {errors[2]:.4e}")
     assert errors[0] < 2.8e-3 and errors[1] < 3.6e-3 and errors[2] < 1.75e-3
     density = final[registered_variables.density_index]
-    assert density.max() < 1.0 + 1e-10 and density.min() > 0.125 - 1e-10
+    overshoot, undershoot = SOD_EXTREMA_BOUNDS[weight]
+    print(f"{weight}: density overshoot {density.max() - 1.0:.4e}, undershoot {0.125 - density.min():.4e}")
+    assert density.max() < 1.0 + overshoot and density.min() > 0.125 - undershoot
 
 
 def _sound_wave_error(num_cells):
@@ -317,10 +338,18 @@ def test_double_blast_stays_positive(double):
 # ========================== ghost cells ==============================
 
 
+#: The ghost layers of the hydrodynamic form per dimensionality: one right-hand side reads 5 cells to either side
+#: with the ramped correction weight (the standard; its velocity falls reach one cell further) and 4 with the
+#: smoothness switch; in 2D and 3D rounded up to a multiple of 4 for the kernels.
+HYDRO_GHOST_CELLS = {"ramp": {1: 5, 2: 8, 3: 8}, "switch": {1: 4, 2: 4, 3: 4}}
+
+
+@pytest.mark.parametrize("weight", ["ramp", "switch"])
 @pytest.mark.parametrize("boundary", [OPEN_BOUNDARY, REFLECTIVE_BOUNDARY], ids=["open", "reflective"])
-def test_more_ghost_cells_give_the_same_result(boundary):
-    """A 2D blast with open or reflective boundaries on every side: the rule of finalize_config (4 layers) against
-    4 more."""
+def test_more_ghost_cells_give_the_same_result(boundary, weight):
+    """A 2D blast with open or reflective boundaries on every side: the rule of finalize_config
+    (``HYDRO_GHOST_CELLS``: 8 layers with the ramped correction weight, 4 with the smoothness switch) against 4
+    more."""
     shape = (32, 32)
     x, y = np.meshgrid(_centres(32), _centres(32), indexing="ij")
     radius = np.sqrt((x - 0.4) ** 2 + (y - 0.45) ** 2)
@@ -329,13 +358,14 @@ def test_more_ghost_cells_give_the_same_result(boundary):
     params = SimulationParams(C_cfl=1.0, t_end=0.03, gamma=1.4)
     results = []
     for extra in (0, 4):
-        config = _config(2, StaticIntVector(*shape), boundary)
+        solver = FD_RIEMANN_IDEAL_GAS._replace(correction_ramp=weight == "ramp")
+        config = _config(2, StaticIntVector(*shape), boundary, solver_config=solver)
         registered_variables = get_registered_variables(config)
         state = construct_primitive_state(
             config=config, registered_variables=registered_variables, **{k: jnp.asarray(v) for k, v in fields.items()}
         )
         config = finalize_config(config, state.shape)
-        assert config.num_ghost_cells == 4
+        assert config.num_ghost_cells == HYDRO_GHOST_CELLS[weight][2]
         config = config._replace(num_ghost_cells=config.num_ghost_cells + extra)
         results.append(np.asarray(time_integration(state, config, params, registered_variables)))
     assert np.max(np.abs(results[0] - results[1])) < 1e-12 * np.max(np.abs(results[1]))
@@ -360,10 +390,13 @@ _REJECTED = {
 @pytest.mark.parametrize("name", list(_SERVED))
 def test_finalize_config_serves_the_hydrodynamic_form(name, dimensionality):
     equation_of_state, solver = _SERVED[name]
-    config = _config(dimensionality, 16, OPEN_BOUNDARY, equation_of_state, solver_config=solver)
-    config = finalize_config(config, (get_registered_variables(config).num_vars,) + (16,) * dimensionality)
-    assert config.solver_config.scheme == RIEMANN_FLUX
-    assert config.num_ghost_cells == 4
+    for weight in ("ramp", "switch"):
+        configured = solver._replace(correction_ramp=weight == "ramp")
+        config = _config(dimensionality, 16, OPEN_BOUNDARY, equation_of_state, solver_config=configured)
+        config = finalize_config(config, (get_registered_variables(config).num_vars,) + (16,) * dimensionality)
+        assert config.solver_config.scheme == RIEMANN_FLUX
+        assert config.solver_config.correction_ramp is (weight == "ramp")
+        assert config.num_ghost_cells == HYDRO_GHOST_CELLS[weight][dimensionality]
 
 
 @pytest.mark.parametrize("name", list(_REJECTED))

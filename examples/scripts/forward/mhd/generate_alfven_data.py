@@ -1,7 +1,6 @@
 """
 Generate all CP Alfvén-wave benchmark data of astronomix and AthenaPK on this
-GPU (paper convergence figure, single-GPU runtime figure and the finite-volume
-single-precision comparison) with one command:
+GPU (paper convergence figure and single-GPU performance figure) with one command:
 
     PYTHONPATH=<repo> python examples/scripts/forward/mhd/generate_alfven_data.py [--steps ...]
 
@@ -17,8 +16,12 @@ Steps (all by default, in this order; ``--steps`` selects a subset by name):
   (AthenaPK's ``PARTHENON_SINGLE_PRECISION`` build; astronomix FV and FD only),
 * ``benchmark_double`` and ``benchmark_single``: time per step of the FV scheme
   against AthenaPK VL2 for N = 16 ... 512 (``validation/athenapk_vl2/benchmark.py``),
-* ``figure_single_precision``: the FV-against-AthenaPK figure from the two
-  benchmark files.
+* ``performance_double``, ``performance_single`` and ``performance_athenapk``:
+  the single-GPU performance runs of R5-FD and VL2-FV to t = 5 and the
+  AthenaPK full run at N = 256 (``alfven_spdp_runtime.py``),
+* ``figure_performance``: the single-GPU performance figure
+  (``alfven_wave3D_dp_runtime``) from these files, the AthenaPK references and
+  the two benchmark files.
 
 The precisions run in separate processes because ``jax_enable_x64`` is global.
 The GPU is picked once (autocvd, unless a queue already set
@@ -48,6 +51,7 @@ VALIDATION = REPOSITORY / "examples" / "scripts" / "validation" / "athenapk_vl2"
 
 REFERENCE_RESOLUTIONS = ["8", "16", "32", "64", "128"]
 BENCHMARK_RESOLUTIONS = ["16", "32", "64", "128", "256", "384", "512"]
+PERFORMANCE_RESOLUTIONS = ["16", "32", "64", "128", "256"]
 
 
 def plan(node: str) -> dict:
@@ -55,6 +59,7 @@ def plan(node: str) -> dict:
     reference = str(VALIDATION / "athenapk_alfven_reference.py")
     convergence = str(HERE / "alfven_convergence.py")
     benchmark = str(VALIDATION / "benchmark.py")
+    performance = str(HERE / "alfven_spdp_runtime.py")
     results = VALIDATION / "results"
     return dict(
         athenapk_double=[
@@ -79,9 +84,27 @@ def plan(node: str) -> dict:
                                              *BENCHMARK_RESOLUTIONS, "--output",
                                              str(results / f"benchmark_{node}_single.json")])
         ],
-        figure_single_precision=[
-            ("FV against AthenaPK figure", [str(VALIDATION / "fv_athenapk_single_precision.py"), "--node", node])
+        # R5-FD has kernels in single precision only: its double-precision runs use the array form, which is slow
+        # (full runs up to N = 128, a short run for the time per step at N = 256).
+        performance_double=[
+            ("VL2-FV performance, double", [performance, "--dp", "--node", node, "--schemes", "VL2-FV",
+                                            "--resolutions", *PERFORMANCE_RESOLUTIONS]),
+            ("R5-FD performance, double", [performance, "--dp", "--node", node, "--schemes", "R5-FD",
+                                           "--resolutions", *PERFORMANCE_RESOLUTIONS[:-1],
+                                           "--short-resolutions", "256"]),
         ],
+        performance_single=[
+            ("VL2-FV performance, single", [performance, "--sp", "--node", node, "--schemes", "VL2-FV",
+                                            "--resolutions", *PERFORMANCE_RESOLUTIONS,
+                                            "--short-resolutions", "384", "512"]),
+            ("R5-FD performance, single", [performance, "--sp", "--node", node, "--schemes", "R5-FD",
+                                           "--resolutions", *PERFORMANCE_RESOLUTIONS[:-1],
+                                           "--short-resolutions", "256", "384"]),
+        ],
+        performance_athenapk=[
+            ("AthenaPK full run N = 256, double", [performance, "--athenapk", "256", "--node", node])
+        ],
+        figure_performance=[("single-GPU performance figure", [performance, "--plot", "--node", node])],
     )
 
 

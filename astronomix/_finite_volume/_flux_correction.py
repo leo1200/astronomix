@@ -140,14 +140,16 @@ def _newly_flagged_cells(failure_codes, attempt: int):
 
     Args:
         failure_codes: The positivity failure codes of the attempt's update.
-        attempt: The attempt number (0-based).
+        attempt: The attempt number (0-based; an integer or a traced scalar).
 
     Returns:
         A boolean mask of the flagged cells.
     """
-    if attempt < NUM_FLUX_CORRECTION_ATTEMPTS - 1:
-        return failure_codes != POSITIVE
-    return failure_codes == DENSITY_FAILURE
+    return jnp.where(
+        attempt < NUM_FLUX_CORRECTION_ATTEMPTS - 1,
+        failure_codes != POSITIVE,
+        failure_codes == DENSITY_FAILURE,
+    )
 
 
 def _corrected_fluxes(high_order_fluxes, first_order_fluxes, correction_mask, axes):

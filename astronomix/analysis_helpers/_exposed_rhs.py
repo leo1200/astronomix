@@ -18,11 +18,15 @@ from astronomix.option_classes.simulation_config import (
     CONSERVATIVE_GAS_STATE,
     FINITE_DIFFERENCE,
     FINITE_VOLUME,
+    RIEMANN_FLUX,
 )
 
 # astronomix functions
 from astronomix._finite_difference._interface_fluxes._weno import (
     _weno_flux,
+)
+from astronomix._finite_difference._time_integrators._ssprk import (
+    _riemann_flux_increment,
 )
 from astronomix._fluid_equations._equations import primitive_state_from_conserved
 from astronomix._geometry.boundaries import _boundary_handler
@@ -40,6 +44,13 @@ def _exposed_rhs(conserved_state, params, config, registered_variables):
     conserved state is padded and given boundary conditions, the WENO interface
     fluxes are differenced to form the spatial RHS, and any active source terms
     (currently viscosity) are added before the ghost cells are stripped again.
+
+    With ``scheme = RIEMANN_FLUX`` the spatial RHS is the stage increment of the
+    time integrator itself (``_riemann_flux_increment``, the function every
+    Runge-Kutta stage evaluates after its boundary fill) per unit step: the
+    increment is ``-dt / h`` times the flux differences, and the fluxes do not
+    depend on the step (the reference step of the guard is the inverse of the
+    largest signal speed of the state), so ``dt / h -> 1 / h`` gives ``R(U)``.
 
     Args:
         conserved_state: The (unpadded) conserved fluid state ``U``.
@@ -72,7 +83,19 @@ def _exposed_rhs(conserved_state, params, config, registered_variables):
     )
 
     if config.solver_mode == FINITE_DIFFERENCE:
-        if not config.mhd:
+        if not config.mhd and config.solver_config.scheme == RIEMANN_FLUX:
+            # The increment of one stage of the integrator for dt / h = 1 / h
+            # (on the Pallas backend the same kernels, differentiated through
+            # their array-form tangents).
+            rhs_q, _, _ = _riemann_flux_increment(
+                conserved_state,
+                None,
+                1 / config.grid_spacing,
+                params,
+                config,
+                registered_variables,
+            )
+        elif not config.mhd:
             dF_x = _weno_flux(conserved_state, params, config, registered_variables, axis=0)
 
             if config.dimensionality >= 2:

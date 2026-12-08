@@ -817,39 +817,66 @@ def _fv_stage_pallas(
     Returns:
         The primitive state after the stage (ghost cells not updated).
     """
-    def evaluate(correction_mask, report_failures):
+    def evaluate(correction_mask, report_failures, inputs):
         """One kernel evaluation with the given correction mask."""
+        stage_state, base_state, time_step, speed, damping, adiabatic_index, stage_params = inputs
         return _fv_stage_pallas_once(
-            stage_primitive_state,
-            base_primitive_state,
+            stage_state,
+            base_state,
             correction_mask,
-            stage_time_step,
-            cleaning_speed,
-            damping_factor,
-            gamma,
+            time_step,
+            speed,
+            damping,
+            adiabatic_index,
             reconstruction,
             report_failures,
             config,
-            params,
+            stage_params,
             registered_variables,
         )
 
+    inputs = (stage_primitive_state, base_primitive_state, stage_time_step, cleaning_speed, damping_factor, gamma,
+              params)
     if not config.solver_config.first_order_flux_correction:
-        return evaluate(None, False)
+        return evaluate(None, False, inputs)
 
-    primitive_state, failure_codes = evaluate(None, True)
-    correction_mask = jnp.zeros_like(failure_codes)
-    for attempt in range(NUM_FLUX_CORRECTION_ATTEMPTS):
-        new_mask = jnp.where(_newly_flagged_cells(failure_codes, attempt), 1.0, correction_mask)
-        # An attempt that flags no new cell keeps the previous evaluation.
-        primitive_state, failure_codes = jax.lax.cond(
-            jnp.any(new_mask != correction_mask),
-            lambda mask: evaluate(mask, True),
-            lambda mask: (primitive_state, failure_codes),
-            new_mask,
-        )
-        correction_mask = new_mask
-    return primitive_state
+    def corrected_state_and_mask(inputs):
+        """The corrected stage and its final correction mask. The attempts run in a while loop, which stops at the
+        first attempt that flags no new cell: a stage without failures costs one evaluation and one reduction, and
+        no state is carried through a conditional (a conditional that passes the state through copies it)."""
+        primitive_state, failure_codes = evaluate(None, True, inputs)
+
+        def flagged(failure_codes, correction_mask, attempt):
+            return jnp.where(_newly_flagged_cells(failure_codes, attempt), 1.0, correction_mask)
+
+        def has_new_cells(carry):
+            attempt, correction_mask, new_mask, _, _ = carry
+            return (attempt < NUM_FLUX_CORRECTION_ATTEMPTS) & jnp.any(new_mask != correction_mask)
+
+        def next_attempt(carry):
+            attempt, _, new_mask, _, _ = carry
+            primitive_state, failure_codes = evaluate(new_mask, True, inputs)
+            return attempt + 1, new_mask, flagged(failure_codes, new_mask, attempt + 1), primitive_state, failure_codes
+
+        no_cells = jnp.zeros_like(failure_codes)
+        attempt = jnp.zeros((), jnp.int32)
+        carry = (attempt, no_cells, flagged(failure_codes, no_cells, attempt), primitive_state, failure_codes)
+        _, correction_mask, _, primitive_state, _ = jax.lax.while_loop(has_new_cells, next_attempt, carry)
+        return primitive_state, correction_mask
+
+    @jax.custom_jvp
+    def corrected_stage(inputs):
+        """The stage with the flux correction."""
+        return corrected_state_and_mask(inputs)[0]
+
+    @corrected_stage.defjvp
+    def corrected_stage_jvp(primals, tangents):
+        """The derivative of the evaluation with the final correction mask (the mask is piecewise constant)."""
+        primitive_state, correction_mask = corrected_state_and_mask(primals[0])
+        _, tangent = jax.jvp(lambda inputs: evaluate(correction_mask, True, inputs)[0], primals, tangents)
+        return primitive_state, tangent
+
+    return corrected_stage(inputs)
 
 
 # -------------------------------------------------------------

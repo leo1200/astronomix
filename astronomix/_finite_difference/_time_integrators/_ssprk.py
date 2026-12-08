@@ -44,9 +44,12 @@ from astronomix.variable_registry.registered_variables import RegisteredVariable
 
 # astronomix functions
 from astronomix._finite_difference._interface_fluxes._riemann_flux import (
+    edge_limiter_sensors,
     interface_flux as riemann_interface_flux,
     maximum_signal_speed,
+    reads_velocity_fall,
     transverse_compression,
+    velocity_fall,
 )
 from astronomix._finite_difference._interface_fluxes._riemann_flux_pallas import _riemann_flux_pallas_supported
 from astronomix._finite_difference._interface_fluxes._weno import (
@@ -148,7 +151,10 @@ def _riemann_flux_increment(
         registered_variables: The registered variables.
 
     Returns:
-        The increment of the conserved state and the density fluxes of the axes.
+        The increment of the conserved state, the density fluxes of the axes
+        and, for MHD with ``smooth_limiters``, the shock sensors of the axes
+        for the edge values of the constrained transport
+        (``_riemann_flux.edge_limiter_sensors``; None otherwise).
     """
     energy_flux_channels = None
     if config.mhd and config.equation_of_state == IDEAL_GAS:
@@ -159,6 +165,11 @@ def _riemann_flux_increment(
         )
     use_kernels = _riemann_flux_pallas_supported(conserved_state, config)
     compression = transverse_compression(conserved_state, params, config, registered_variables)
+    # the velocity falls: the ramped correction weight (the standard) and the smooth limiters read them (the
+    # smoothness switch, correction_ramp=False, reads none)
+    falls = None
+    if reads_velocity_fall(config):
+        falls = velocity_fall(conserved_state, params, config, registered_variables)
     increment, density_fluxes = None, []
     for axis in range(config.dimensionality):
         # The reference step of the guard: one cell over the largest signal speed of the axis.
@@ -167,7 +178,7 @@ def _riemann_flux_increment(
         )
         flux = riemann_interface_flux(
             conserved_state, None if face_fields is None else face_fields[axis], reference_step,
-            compression[axis], params, config, registered_variables, axis,
+            compression[axis], None if falls is None else falls[axis], params, config, registered_variables, axis,
         )
         density_fluxes.append(flux[registered_variables.density_index])
         if use_kernels:
@@ -182,7 +193,10 @@ def _riemann_flux_increment(
             flux = magnetic_energy_corrected_flux(flux, conserved_state, energy_flux_channels, axis)
         divergence = -dt_over_dx * (flux - _shift(flux, 1, axis=axis + 1))
         increment = divergence if increment is None else increment + divergence
-    return increment, tuple(density_fluxes)
+    edge_sensors = None
+    if config.mhd and config.solver_config.smooth_limiters:
+        edge_sensors = edge_limiter_sensors(conserved_state, falls, params, config, registered_variables)
+    return increment, tuple(density_fluxes), edge_sensors
 
 
 def _riemann_flux_rhs_on_padded_shards(
@@ -210,19 +224,19 @@ def _riemann_flux_rhs_on_padded_shards(
     def array_form(state, fields, time_step, spacing, parameters):
         if fields is not None:
             state = update_cell_center_fields(state, *fields, config, registered_variables, parameters)
-        increment, density_fluxes = _riemann_flux_increment(
+        increment, density_fluxes, edge_sensors = _riemann_flux_increment(
             state, fields, time_step / spacing, parameters, config, registered_variables
         )
         if fields is None:
             return state, increment, None, density_fluxes
         if config.equation_of_state == IDEAL_GAS:
             *field_increments, energy = flux_form_ct_rhs_with_energy(
-                state, *fields, time_step, spacing, parameters, config, registered_variables
+                state, *fields, time_step, spacing, parameters, config, registered_variables, edge_sensors
             )
             increment = increment.at[registered_variables.energy_index].add(energy)
         else:
             field_increments = flux_form_ct_rhs(
-                state, *fields, time_step, spacing, parameters, config, registered_variables
+                state, *fields, time_step, spacing, parameters, config, registered_variables, edge_sensors
             )
         return state, increment, tuple(field_increments), density_fluxes
 
@@ -367,7 +381,7 @@ def _ssprk_with_ct(
         density_index = registered_variables.density_index
 
         if config.solver_config.scheme == RIEMANN_FLUX:
-            rhs_q, (density_flux_x, density_flux_y, density_flux_z) = _riemann_flux_increment(
+            rhs_q, (density_flux_x, density_flux_y, density_flux_z), edge_sensors = _riemann_flux_increment(
                 current_q, (bx, by, bz), dtdx, params, config, registered_variables
             )
         else:
@@ -448,12 +462,14 @@ def _ssprk_with_ct(
         if config.solver_config.scheme == RIEMANN_FLUX:
             if config.equation_of_state == IDEAL_GAS:
                 rhs_bx, rhs_by, rhs_bz, ct_energy = flux_form_ct_rhs_with_energy(
-                    current_q, bx, by, bz, dt_tilde, grid_spacing, params, config, registered_variables
+                    current_q, bx, by, bz, dt_tilde, grid_spacing, params, config, registered_variables,
+                    edge_sensors,
                 )
                 rhs_q = rhs_q.at[registered_variables.energy_index].add(ct_energy)
             else:
                 rhs_bx, rhs_by, rhs_bz = flux_form_ct_rhs(
-                    current_q, bx, by, bz, dt_tilde, grid_spacing, params, config, registered_variables
+                    current_q, bx, by, bz, dt_tilde, grid_spacing, params, config, registered_variables,
+                    edge_sensors,
                 )
         else:
             rhs_bx, rhs_by, rhs_bz = _constrained_transport_rhs_from_slices(
@@ -664,7 +680,7 @@ def _hydro_step_rhs(
     dtdz = dt_tilde / grid_spacing
 
     if config.solver_config.scheme == RIEMANN_FLUX:
-        rhs_q, density_fluxes = _riemann_flux_increment(
+        rhs_q, density_fluxes, _ = _riemann_flux_increment(
             current_q, None, dtdx, params, config, registered_variables
         )
         return rhs_q + explicit_sources(

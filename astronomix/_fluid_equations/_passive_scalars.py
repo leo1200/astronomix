@@ -443,7 +443,12 @@ def advect_passive_scalars(
         rhs = advection_rhs if rhs is None else rhs
         stage_1 = stack + substep_dt * rhs(stack)
         stage_2 = 0.75 * stack + 0.25 * (stage_1 + substep_dt * rhs(stage_1))
-        return (1.0 / 3.0) * stack + (2.0 / 3.0) * (stage_2 + substep_dt * rhs(stage_2))
+        if stack.dtype == jnp.float64:
+            return (1.0 / 3.0) * stack + (2.0 / 3.0) * (stage_2 + substep_dt * rhs(stage_2))
+        # In float32 the weights 1/3 and 2/3 both round up and sum to 1 + 2^-25,
+        # which would scale the scalars by that factor every substep; the
+        # difference form has an implied weight of exactly 1 - 2/3 on the start.
+        return stack + (2.0 / 3.0) * ((stage_2 + substep_dt * rhs(stage_2)) - stack)
 
     # SUB-CYCLING. The hydro time step is limited by |u| + c, which bounds this
     # advection's |u| but NOT the companion density's positivity: the explicit

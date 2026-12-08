@@ -1,10 +1,11 @@
-"""Magnetically driven jet (3D MHD) — paper figure, finite-difference solver.
+"""Magnetically driven jet (3D MHD) — paper figure, R5-FD.
 
 A magnetic tower launched from a magnetized central region in an initially
-uniform medium (vector-potential initial condition), evolved with the
-finite-difference scheme (WENO-Z weights, positivity-preserving WENO,
-constrained transport) at C_cfl = 0.75 with SSPRK4, the combination for which
-positivity preservation is provable.
+uniform medium (vector-potential initial condition), evolved with R5-FD in its
+standard configuration: the finite-difference scheme with a Riemann flux
+(preset ``FD_RIEMANN_IDEAL_GAS``: bounded HLLD, flux-form constrained
+transport, SSPRK(5,4)) at C_cfl = 1.0, single precision, Pallas kernels, no
+floors.
 
 The figure is a density slice through the jet axis at t = 5.0. Only that
 slice is cached under ``data/``, so the figure can be re-styled without
@@ -14,31 +15,22 @@ The box is periodic. Nothing reaches its faces before t = 5: the bow shock,
 the fastest signal, stays well inside, and the initial field decays as
 exp(-r^2), so open boundaries would give the same solution.
 
-    PYTHONPATH=$(git rev-parse --show-toplevel) python examples/scripts/forward/mhd/mhd_jet.py [--res N] [--gpus M] [--block bx,by,bz] [--lsrk4] [--rerun]
+    PYTHONPATH=$(git rev-parse --show-toplevel) python examples/scripts/forward/mhd/mhd_jet.py [--res N] [--gpus M] [--block bx,by,bz] [--rerun]
 
-The run is domain-decomposed along x across ``--gpus M`` devices of one
-process, or, when launched by ``srun`` with one task per GPU, across all GPUs
-of all tasks (``pytests/runners/mhd_jet.sh``). The positivity-preserving MHD
-fluxes need about 100 GB of temporary memory per 2.7e8 cells (fp32, SSPRK4),
-so 768^3 is the largest grid on the four GPUs of one node and 1024^3 needs at
-least two nodes:
+The paper figure is the 512^3 run on one GPU (``--res 512``; about 42 GiB of
+device memory). The run can be domain-decomposed along x across ``--gpus M``
+devices of one process, or, when launched by ``srun`` with one task per GPU,
+across all GPUs of all tasks (``pytests/runners/mhd_jet.sh``).
 
-    sbatch --nodes=1 --ntasks-per-node=1 pytests/runners/mhd_jet.sh --res 768 --gpus 4 --rerun
-    sbatch --nodes=4 --time=12:00:00 pytests/runners/mhd_jet.sh --res 1024 --rerun
-
-``--lsrk4`` selects the 2N-storage LSRK4 integrator, one full-state buffer
-fewer than SSPRK4; it is not strong stability preserving, so positivity
-preservation is then no longer provable.
-
-``--ct-upwind`` adds the upwind dissipation of the CT edge EMFs at its default
-strength (the setup of the supersonic turbulence); the run is cached and drawn
-under ``mhd_jet_fd_<N>_uct`` and compared with the plain run of the same
-resolution when that is cached.
+Next to the figure the script prints what the text quotes: the number of
+steps, the runtime, the extrema of density and pressure and the position of
+the jet head (``jet_head_position``).
 """
 
 # general
 import os
 import sys
+import time
 
 
 def _num_gpus_from_argv():
@@ -102,9 +94,9 @@ from astronomix import (
     PALLAS,
     PERIODIC_BOUNDARY,
 )
+from astronomix.option_classes.presets import FD_RIEMANN_IDEAL_GAS
 from astronomix.option_classes.simulation_config import (
-    LSRK4,
-    SSPRK54,
+    FINITE_DIFFERENCE,
     VARAXIS,
     XAXIS,
     YAXIS,
@@ -126,7 +118,6 @@ from astronomix import (
     BoundarySettings,
     BoundarySettings1D,
     BackendConfig,
-    FDSolverConfig,
 )
 
 # astronomix functions
@@ -156,14 +147,13 @@ RHO_0 = 1.0
 P_0 = 1.0
 A0 = 20.0
 
-# The CFL number up to which positivity-preserving WENO is provable with
-# SSPRK4.
-C_CFL = 0.75
+# The CFL number of R5-FD.
+C_CFL = 1.0
 
-# Opt into the low-storage, non-SSP LSRK4 integrator.
-USE_LSRK4 = "--lsrk4" in sys.argv
-CT_UPWIND = "--ct-upwind" in sys.argv
-RUN_SUFFIX = "_uct" if CT_UPWIND else ""
+# The jet head is where the density, averaged over the band of this half
+# width around the jet axis, last lies below this level.
+HEAD_BAND_HALF_WIDTH = 1.0
+HEAD_DENSITY_LEVEL = 0.5
 
 
 def _resolution_from_argv():
@@ -173,9 +163,9 @@ def _resolution_from_argv():
     return 256
 
 
-def cache_path(num_cells, suffix=RUN_SUFFIX):
-    """Return the cache path for the FD jet run at ``num_cells``^3."""
-    return DATA_DIR / f"mhd_jet_fd_{num_cells}{suffix}.npz"
+def cache_path(num_cells):
+    """Return the cache path for the R5-FD jet run at ``num_cells``^3."""
+    return DATA_DIR / f"mhd_jet_r5fd_{num_cells}.npz"
 
 
 def make_config(num_cells, boundary_type=PERIODIC_BOUNDARY):
@@ -191,12 +181,8 @@ def make_config(num_cells, boundary_type=PERIODIC_BOUNDARY):
     axis_boundaries = BoundarySettings1D(boundary_type, boundary_type)
     return SimulationConfig(
         mhd=True,
-        solver_config=FDSolverConfig(
-            time_integrator=LSRK4 if USE_LSRK4 else SSPRK54,
-            weno_z=True,
-            weno_positivity_preserving=True,
-            ct_upwind_dissipation=CT_UPWIND,
-        ),
+        solver_mode=FINITE_DIFFERENCE,
+        solver_config=FD_RIEMANN_IDEAL_GAS,
         progress_bar=True,
         dimensionality=3,
         box_size=BOX_SIZE,
@@ -322,7 +308,7 @@ def build_initial_state(config, registered_variables, sharding, num_cells):
 
 
 def simulate(num_cells):
-    """Run the finite-difference MHD jet simulation at ``num_cells``^3.
+    """Run the R5-FD MHD jet simulation at ``num_cells``^3.
 
     Args:
         num_cells: The per-dimension resolution of the cubic grid.
@@ -330,7 +316,8 @@ def simulate(num_cells):
     Returns:
         A dict with the density slice through the jet axis (the x-z plane at
         mid-y), the extrema of the final state, the number of steps, the
-        runtime and the compiled temporary memory per device.
+        runtime of the time loop, the wall time including compilation, and
+        the compiled temporary and the peak device memory per device.
     """
     config = make_config(num_cells)
     registered_variables = get_registered_variables(config)
@@ -346,6 +333,7 @@ def simulate(num_cells):
     )
 
     config = finalize_config(config, initial_state.shape)
+    start = time.time()
     result = time_integration(
         initial_state,
         config,
@@ -360,17 +348,28 @@ def simulate(num_cells):
     summary = dict(
         density_slice=gather_to_host(density[:, num_cells // 2, :]),
         minimum_density=float(jnp.min(density)),
+        maximum_density=float(jnp.max(density)),
         minimum_pressure=float(jnp.min(pressure)),
+        maximum_pressure=float(jnp.max(pressure)),
         all_finite=bool(jnp.all(jnp.isfinite(final_state))),
         num_iterations=int(result.num_iterations),
         runtime=float(result.runtime),
+        wall_time=time.time() - start,
         temporary_memory_bytes=int(result.temporary_memory_bytes),
+        peak_memory_bytes=max(
+            int((device.memory_stats() or {}).get("peak_bytes_in_use", 0)) for device in jax.local_devices()
+        ),
+        precision=str(final_state.dtype),
+        C_cfl=C_CFL,
+        num_gpus=NUM_GPUS,
     )
     print(
-        f"  {summary['num_iterations']} steps in {summary['runtime']:.1f} s, "
+        f"  {summary['num_iterations']} steps in {summary['runtime']:.1f} s "
+        f"(wall time with compilation {summary['wall_time']:.1f} s, {summary['precision']}), "
         f"temporary memory {summary['temporary_memory_bytes'] / 1024**3:.1f} GiB per device, "
-        f"min density {summary['minimum_density']:.3e}, "
-        f"min pressure {summary['minimum_pressure']:.3e}, "
+        f"peak device memory {summary['peak_memory_bytes'] / 1024**3:.1f} GiB, "
+        f"density in [{summary['minimum_density']:.4e}, {summary['maximum_density']:.4e}], "
+        f"pressure in [{summary['minimum_pressure']:.4e}, {summary['maximum_pressure']:.4e}], "
         f"finite: {summary['all_finite']}"
     )
     return summary
@@ -389,7 +388,7 @@ def get_run(num_cells, rerun):
     path = cache_path(num_cells)
     if path.exists() and not rerun:
         return np.load(path)["density_slice"]
-    print(f"running FD MHD jet at {num_cells}^3 on {NUM_GPUS} GPU(s) ...")
+    print(f"running the R5-FD MHD jet at {num_cells}^3 on {NUM_GPUS} GPU(s) ...")
     summary = simulate(num_cells)
     # Every process holds the gathered slice; one writes the cache.
     if jax.process_index() == 0:
@@ -398,26 +397,54 @@ def get_run(num_cells, rerun):
     return summary["density_slice"]
 
 
+def jet_head_position(density_slice):
+    """Return the distance of the jet head from the box center.
+
+    The density slice is averaged over the band ``|x - x_c| <=
+    HEAD_BAND_HALF_WIDTH`` around the jet axis and over the two jets; the head
+    is the largest distance along the axis at which this mean lies below
+    ``HEAD_DENSITY_LEVEL`` (linearly interpolated between cell centers).
+
+    Args:
+        density_slice: The density in the plane through the jet axis, indexed
+            ``[z, x]`` with the jet along the first axis.
+
+    Returns:
+        The distance of the jet head from the center, NaN when the band mean
+        never falls below the level.
+    """
+    num_cells = density_slice.shape[0]
+    center = num_cells // 2
+    grid_spacing = BOX_SIZE / num_cells
+    band_cells = int(round(HEAD_BAND_HALF_WIDTH / grid_spacing))
+    both_jets = 0.5 * (density_slice + density_slice[::-1, :])
+    band_mean = both_jets[center:, center - band_cells : center + band_cells].mean(axis=1)
+    distance = (np.arange(center) + 0.5) * grid_spacing
+    below = np.where(band_mean < HEAD_DENSITY_LEVEL)[0]
+    if len(below) == 0 or below[-1] + 1 >= len(band_mean):
+        return float("nan")
+    last = below[-1]
+    fraction = (HEAD_DENSITY_LEVEL - band_mean[last]) / (band_mean[last + 1] - band_mean[last])
+    return float(distance[last] + fraction * grid_spacing)
+
+
 def plot(num_cells, rerun):
     """Render the jet-axis density slice figure.
 
     Loads (or regenerates) the cached density slice through the jet axis (the
     x-z plane at mid-y) and saves the figure as ``.png``, ``.pdf`` and
-    ``.svg`` (``mhd_jet_fd_{num_cells}``).
+    ``.svg`` (``mhd_jet_r5fd_{num_cells}``).
 
     Args:
         num_cells: The per-dimension resolution of the run to plot.
         rerun: When True, force the underlying simulation to be re-run.
     """
     density_slice = get_run(num_cells, rerun).T
-    plain_path = cache_path(num_cells, suffix="")
-    if CT_UPWIND and plain_path.exists():
-        plain_slice = np.load(plain_path)["density_slice"].T
-        print(
-            f"with vs without the upwind EMF dissipation at {num_cells}^3: mean |density difference| "
-            f"{np.mean(np.abs(density_slice - plain_slice)):.3e} (mean density {np.mean(plain_slice):.3e}, "
-            f"max |difference| {np.max(np.abs(density_slice - plain_slice)):.3e})"
-        )
+    print(
+        f"R5-FD jet at {num_cells}^3: jet head (band mean of the density below {HEAD_DENSITY_LEVEL}) at a distance "
+        f"of {jet_head_position(density_slice):.2f} from the center; density in the slice "
+        f"[{density_slice.min():.4f}, {density_slice.max():.4f}]"
+    )
 
     use_paper_style()
     width = COLUMN_WIDTH if TWO_COLUMN else 0.7 * TEXT_WIDTH
@@ -439,7 +466,7 @@ def plot(num_cells, rerun):
     # High raster resolution so the density panel stays crisp, including the
     # image embedded (rasterized) inside the PDF/SVG vector outputs.
     dpi = 600
-    out = layout_path(FIG_DIR / f"mhd_jet_fd_{num_cells}{RUN_SUFFIX}.png")
+    out = layout_path(FIG_DIR / f"mhd_jet_r5fd_{num_cells}.png")
     for suffix in (".png", ".pdf", ".svg"):
         fig.savefig(out.with_suffix(suffix), dpi=dpi)
     plt.close(fig)

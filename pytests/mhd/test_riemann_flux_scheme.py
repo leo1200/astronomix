@@ -221,18 +221,20 @@ def _smooth_fields(equation_of_state):
 
 
 #: Upper bounds of the error after half a period at a CFL number of 0.5 in float64, about 1.5 times the measured
-#: values (CPU and GPU: isothermal 1.489e-3 at 8 cells and 1.589e-5 at 16, ideal gas 1.602e-3 and 1.282e-5). From
-#: 8 to 16 cells the error falls faster than with the order of the scheme (orders 6.55 and 6.97): at 8 cells the
-#: smoothness switch of the cell-flux correction takes the wave for a rough flow. The bounds guard against a
-#: regression; they measure no order.
-ALFVEN_WAVE_ERROR = {(ISOTHERMAL, 8): 2.3e-3, (ISOTHERMAL, 16): 2.4e-5, (IDEAL_GAS, 8): 2.4e-3, (IDEAL_GAS, 16): 2.0e-5}
+#: values of the presets, which take the ramped correction weight (GPU: isothermal 5.251e-4 at 8 cells and
+#: 1.589e-5 at 16, ideal gas 5.270e-4 and 1.282e-5; orders from 8 to 16 cells 5.05 and 5.36). With the smoothness
+#: switch (``correction_ramp=False``; CPU and GPU: 1.489e-3 and 1.602e-3 at 8 cells, the same values at 16) the
+#: error falls faster than with the order of the scheme from 8 to 16 cells (orders 6.55 and 6.97): at 8 cells the
+#: switch takes the wave for a rough flow. The 8-cell bounds were 2.3e-3 and 2.4e-3 for the switch and are 8.0e-4
+#: for the ramp. The bounds guard against a regression; they measure no order.
+ALFVEN_WAVE_ERROR = {(ISOTHERMAL, 8): 8.0e-4, (ISOTHERMAL, 16): 2.4e-5, (IDEAL_GAS, 8): 8.0e-4, (IDEAL_GAS, 16): 2.0e-5}
 #: The order of the reconstruction is five. The order of the time integration is three for the isothermal
 #: preset (SSPRK(3,3)) and four for the ideal-gas preset (SSPRK(5,4)), so the time step of the order test
 #: falls as dx^(5/3) and dx^(5/4): the CFL number of N cells is ``ALFVEN_WAVE_CFL * (8 / N)^exponent``.
 #: Measured on a GPU from 16 to 32 cells in float64, the precision of this module (an error of 3e-7 is at the
 #: rounding of float32): isothermal 1.277e-5 and 3.422e-7 (CFL numbers 0.315 and 0.198), order 5.22; ideal gas
-#: 1.281e-5 and 3.396e-7 (0.420 and 0.354), order 5.24. With half the time step the orders are 5.25 and 5.23:
-#: the error is the one of the reconstruction.
+#: 1.281e-5 and 3.396e-7 (0.420 and 0.354), order 5.24, with the ramped correction weight and with the smoothness
+#: switch alike. With half the time step the orders are 5.25 and 5.23: the error is the one of the reconstruction.
 ALFVEN_WAVE_CFL = 0.5
 ALFVEN_WAVE_CFL_EXPONENT = {ISOTHERMAL: 2.0 / 3.0, IDEAL_GAS: 1.0 / 4.0}
 ALFVEN_WAVE_ORDER = 4.8
@@ -354,8 +356,9 @@ def test_mach_ten_collision_stays_positive():
 
 
 #: The ghost layers that ``finalize_config`` derives from the stencils of the scheme and from the boundary
-#: fills of the time integrator: 7 with SSPRK(3,3) (isothermal preset) and SSPRK(5,4) (ideal-gas preset), which
-#: both fill the boundary before every right-hand side, rounded up to 8 so that a kernel block tiles the grid.
+#: fills of the time integrator: 8 with SSPRK(3,3) (isothermal preset) and SSPRK(5,4) (ideal-gas preset), which
+#: both fill the boundary before every right-hand side (the ramped correction weight of the presets reads 8
+#: layers; the smoothness switch 7, rounded up to 8 so that a kernel block tiles the grid).
 DERIVED_GHOST_CELLS = {ISOTHERMAL: 8, IDEAL_GAS: 8}
 
 
