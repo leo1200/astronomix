@@ -28,7 +28,7 @@ The factors of seed s, read at the centre x_c(s) of its home cell, are
 
 each exactly 0 where its hard check fails, with f_s the product of the
 other factors, the seed's own weight, S(a) = 3a² − 2a³ the smooth step of an
-activation, flat at 0 and 1, and δ the merging width. A neighbour holds a
+activation, flat at 0 and 1, and δ = ω the merging width. A neighbour holds a
 seed back fully when its activation is at least the seed's own weight, and not at all below (1 − δ) times it, where it merges into the seed
 once the seed is the more active. The checks see the gas plus the seed's own mass and
 momentum, spread over its 27 TSC cells as in the potential, so that the
@@ -57,7 +57,7 @@ After the activations and the new seeds, every seed merges into the more
 active seeds within its reach (``_sink_particle_merging.py``), at a rate in
 time, giving up its claim on its home cell with what it gives.
 
-With every width at its hard limit (ω = ℓ = δ = τ = 0), each factor is a
+With every width at its hard limit (ω = ℓ = τ = 0, so that δ = 0), each factor is a
 hard check of Federrath et al. (2010), a seed becomes a full sink in the
 first step its cell passes them all, and no seed merges.
 
@@ -110,6 +110,7 @@ from astronomix._modules._sink_particles._sink_particle_helpers import (
     _control_volume_energies,
     _control_volume_offsets,
     _density_threshold,
+    _derived_widths,
     _interior_cell_indices,
     _interior_mask,
     _periodic_box,
@@ -789,7 +790,7 @@ def _proximity_factor(
         1.0
         - _smooth_step(
             1.0 - _safe_divide(activation[None, :], own_weight[:, None]),
-            config.sink_particle_config.merging_width,
+            _derived_widths(config.sink_particle_config).merging_width,
         )
     )
     return _exclusion_factor(distance_squared, hold, counts, config)

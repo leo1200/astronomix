@@ -6,9 +6,11 @@ from 0 to 1 with smooth versions of the creation checks of Federrath et al.
 (2010), ApJ 713, 269, Section 2.2, and they accrete the gas above the density
 threshold within their accretion radius (Section 2.3), at a rate that rises
 with the smooth step 3a² − 2a³ of their activation a. A seed merges into a
-more active seed within its accretion radius. The widths of the smooth checks and the activation time are set
-here; at their hard limit the checks are those of the paper. The density threshold is derived
-from the Jeans length resolution (Eq. 32 of the paper).
+more active seed within its accretion radius. The widths of the smooth
+checks and the activation time are set here; with ``check_width``,
+``spatial_width_in_cells``, ``position_update_mass`` and ``activation_time``
+all 0 the scheme is the hard scheme of the paper. The density threshold is
+derived from the Jeans length resolution (Eq. 32 of the paper).
 They move with a kick-drift-kick leapfrog, once per hydro step, and all their
 gravity goes through the grid (Gong & Ostriker 2013, ApJS 204, 8). All options
 here are static: changing them triggers recompilation.
@@ -71,21 +73,35 @@ class SinkParticleConfig(NamedTuple):
     #: Width ω of the smooth steps that replace the yes/no creation and
     #: accretion checks, in units of each check's own margin (e.g. ρ / ρ_res − 1
     #: for the density check). A check contributes 0 below its threshold and 1
-    #: beyond threshold + ω. 0 gives the hard checks. Must be ≥ 0.
+    #: beyond threshold + ω. ω also sets two derived widths:
+    #:
+    #: * the sharpness β = 1 / ω of the sharing of a cell's gas between the
+    #:   seeds that can accrete it: each seed's share is weighted by e^(−β η),
+    #:   with η the specific energy of the gas relative to the seed in units
+    #:   of c_s², so the weight falls by a factor e over the energy ω c_s² over
+    #:   which the potential-minimum check falls from 1 to 0;
+    #: * the merging width δ = ω: a seed of activation a merges into one of
+    #:   activation a' within its accretion radius with a fraction that rises
+    #:   from 0 at a = a' to 1 at a ≤ (1 − δ) a', taken at a rate set by the
+    #:   activation time; within a home cell the earlier seed counts as
+    #:   1 / (1 − δ) times as active. Over the same width, a neighbour stops
+    #:   holding a seed back in f_prox as its activation falls below the
+    #:   seed's own weight.
+    #:
+    #: ω = 0 gives the hard checks, β = ∞ (the most bound seed takes all of a
+    #: cell's gas) and δ = 0 (any less active seed merges completely). The hard
+    #: scheme needs ω = 0 together with ``spatial_width_in_cells``,
+    #: ``position_update_mass`` and ``activation_time`` set to 0. Must lie in
+    #: [0, 1).
     check_width: float = 0.1
 
     #: Width ℓ, in cells, over which spatial weights pass from 1 to 0: the edge
     #: of the accretion radius, the passage from a cell to its neighbour, and
     #: the softening of a sink's potential in the accretion bound check. 0
-    #: gives sharp edges. Must lie in [0, 1].
+    #: gives sharp edges. The hard scheme needs ℓ = 0, together with
+    #: ``check_width``, ``position_update_mass`` and ``activation_time`` set
+    #: to 0. Must lie in [0, 1].
     spatial_width_in_cells: float = 0.5
-
-    #: Sharpness β of the sharing of a cell's gas between the seeds that can
-    #: accrete it: each seed's share is weighted by e^(−β η), with η the
-    #: specific energy of the gas relative to the seed in units of c_s². As
-    #: β → ∞ the most bound seed takes it all. Must be > 0; ``float("inf")``
-    #: is allowed.
-    sharing_sharpness: float = 10.0
 
     #: Mass ε, in units of ρ_res ΔV, added to a seed's mass in the
     #: denominator of its position update, so that a seed that has accreted
@@ -95,18 +111,10 @@ class SinkParticleConfig(NamedTuple):
     #: holds far more, moves almost as without it. Much smaller values let a
     #: light seed follow the gas it takes so closely that the derivatives of
     #: its position and velocity grow from step to step. 0 moves a seed to the
-    #: centre of mass of itself and the accreted gas. Must be ≥ 0.
+    #: centre of mass of itself and the accreted gas. The hard scheme needs
+    #: ε = 0, together with ``check_width``, ``spatial_width_in_cells`` and
+    #: ``activation_time`` set to 0. Must be ≥ 0.
     position_update_mass: float = 1.0
-
-    #: Width δ of the merging of a seed into a more active one within its
-    #: accretion radius: a seed of activation a merges into one of activation
-    #: a' with a fraction that rises from 0 at a = a' to 1 at a ≤ (1 − δ) a',
-    #: taken at a rate set by the activation time; within a home cell the
-    #: earlier seed counts as 1 / (1 − δ) times as active. 0 merges any less
-    #: active seed completely. Over the
-    #: same width, a neighbour stops holding a seed back in f_prox as its
-    #: activation falls below the seed's own weight. Must lie in [0, 1).
-    merging_width: float = 0.1
 
     #: Activation time τ, in units of the free-fall time at the density
     #: threshold, (3π / (32 G ρ_res))^½: the activation of a seed rises
@@ -116,5 +124,7 @@ class SinkParticleConfig(NamedTuple):
     #: fraction f of a per-step accretion at the rate f / (1 − f) per τ, and
     #: gives the fraction μ of a per-step merge at the rate μ per τ. 0 raises
     #: the activation to the weight at once, and keeps the per-step
-    #: fractions. Must be ≥ 0.
+    #: fractions. The hard scheme needs τ = 0, together with ``check_width``,
+    #: ``spatial_width_in_cells`` and ``position_update_mass`` set to 0. Must
+    #: be ≥ 0.
     activation_time: float = 0.05

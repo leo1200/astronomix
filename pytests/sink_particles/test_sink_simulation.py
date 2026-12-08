@@ -350,6 +350,29 @@ def test_sink_particle_config_requirements(unsupported_options, state_shape):
         finalize_config(config, state_shape)
 
 
+@pytest.mark.parametrize(
+    "check_width",
+    [1.0, 1.5, -0.1, float("nan")],
+    ids=["one", "above_one", "negative", "nan"],
+)
+def test_check_width_outside_its_range_is_rejected(check_width):
+    """``finalize_config`` must reject a check width ω outside [0, 1), the
+    range of the merging width δ = ω derived from it.
+
+    Args:
+        check_width: The check width ω.
+    """
+    config = SimulationConfig(
+        dimensionality=3,
+        gravity_config=GravityConfig(self_gravity=True),
+        state_struct=True,
+        sink_particle_config=SinkParticleConfig(sink_particles=True, check_width=check_width),
+    )
+
+    with pytest.raises(ValueError, match="check_width"):
+        finalize_config(config, (5, 16, 16, 16))
+
+
 if __name__ == "__main__":
     test_conservation_in_run(SIMPLE_SOURCE, False)
     test_conservation_in_run(SECOND_ORDER_CONSERVATIVE, False)

@@ -1,15 +1,16 @@
 """
 Helpers shared by the sink particle modules: the slot arrays (empty slots,
 padding of the sinks passed into a run, the error when the slots run out),
-the cell offsets of a control volume and of the cells within reach of a
-sink, the squared sound speed and the density threshold (Federrath et al.
-2010, ApJ 713, 269, Eq. 32), the mapping of cell indices across the box
-boundaries, the fixed-length list of cells, and the energies of the gas in a
-control volume.
+the widths derived from the check width, the cell offsets of a control
+volume and of the cells within reach of a sink, the squared sound speed and
+the density threshold (Federrath et al. 2010, ApJ 713, 269, Eq. 32), the
+mapping of cell indices across the box boundaries, the fixed-length list of
+cells, and the energies of the gas in a control volume.
 """
 
 # general
 import inspect
+import math
 from typing import NamedTuple
 
 # numerics
@@ -45,6 +46,7 @@ from astronomix.option_classes.simulation_config import (
 )
 
 # astronomix containers
+from astronomix._modules._sink_particles._sink_particle_options import SinkParticleConfig
 from astronomix.data_classes.simulation_state_struct import SinkParticles
 from astronomix.option_classes.simulation_config import SimulationConfig
 from astronomix.option_classes.simulation_params import SimulationParams
@@ -168,6 +170,40 @@ def _pad_sink_particles(
             [(0, num_missing_slots)] + [(0, 0)] * (field.ndim - 1),
         ),
         sink_particles,
+    )
+
+
+class DerivedWidths(NamedTuple):
+    """The widths of the sink scheme that follow from the check width ω."""
+
+    #: β = 1 / ω, of the sharing of a cell's gas between the seeds that can
+    #: accrete it; ∞ at ω = 0.
+    sharing_sharpness: float
+
+    #: δ = ω, of the merging of a seed into a more active one and of the
+    #: release of a seed by a neighbour in f_prox.
+    merging_width: float
+
+
+def _derived_widths(sink_particle_config: SinkParticleConfig) -> DerivedWidths:
+    """
+    β and δ from the check width ω of the configuration.
+
+    β = 1 / ω makes the sharing weight e^(−β η) fall by a factor e over the
+    energy ω c_s² over which the potential-minimum check falls from 1 to 0.
+    Both are computed here at every use rather than stored in the
+    configuration, so that they always follow its current ω.
+
+    Args:
+        sink_particle_config: The sink particle configuration.
+
+    Returns:
+        β and δ.
+    """
+    check_width = sink_particle_config.check_width
+    return DerivedWidths(
+        sharing_sharpness=math.inf if check_width == 0.0 else 1.0 / check_width,
+        merging_width=check_width,
     )
 
 

@@ -95,9 +95,7 @@ NUM_SNAPSHOTS = 100
 HARD_LIMIT = dict(
     check_width=0.0,
     spatial_width_in_cells=0.0,
-    sharing_sharpness=math.inf,
     position_update_mass=0.0,
-    merging_width=0.0,
     activation_time=0.0,
 )
 

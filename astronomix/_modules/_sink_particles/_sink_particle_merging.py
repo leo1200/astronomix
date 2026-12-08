@@ -9,7 +9,7 @@ the end of the formation, seed j gives seed i the fraction
 
     μ_ij = K(|y_i − y_j| − ℓ Δx) step_δ(1 − b_ij a_j / a_i)
 
-of its mass and momentum, with K the radial weight of f_prox and δ the
+of its mass and momentum, with K the radial weight of f_prox and δ = ω the
 merging width: only a less active seed gives, so two seeds of activation 1
 in different home cells never merge, and seeds merge within the reach of
 f_prox. Seeds of one home cell merge by their order alone, with K = 1
@@ -62,7 +62,10 @@ from astronomix.data_classes.simulation_state_struct import SinkParticles
 from astronomix.option_classes.simulation_config import SimulationConfig
 
 # astronomix functions
-from astronomix._modules._sink_particles._sink_particle_helpers import _periodic_box
+from astronomix._modules._sink_particles._sink_particle_helpers import (
+    _derived_widths,
+    _periodic_box,
+)
 from astronomix._modules._sink_particles._sink_particle_smoothing import (
     _radial_weight,
     _safe_divide,
@@ -118,7 +121,7 @@ def _merge_fractions(
         accretion_radius + spatial_width,
         spatial_width,
     )
-    merging_width = sink_particle_config.merging_width
+    merging_width = _derived_widths(sink_particle_config).merging_width
     bias = jnp.where(
         is_same_home & (generation[:, None] < generation[None, :]),
         1.0 - merging_width,

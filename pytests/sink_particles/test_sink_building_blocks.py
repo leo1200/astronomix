@@ -3,7 +3,8 @@ The building blocks of the smooth sink formation and accretion
 (``_sink_particle_smoothing.py``): each is exact outside its band, reduces to
 its hard branch as its width goes to 0, and has finite derivatives where a
 distance or a volume is 0. The safe division has exact, finite derivatives
-also where the square of its denominator underflows.
+also where the square of its denominator underflows. The widths derived from
+the check width take their hard values at a check width of 0.
 """
 
 # numerics
@@ -17,10 +18,12 @@ import jax
 import jax.numpy as jnp
 
 # astronomix containers
+from astronomix import SinkParticleConfig
 from astronomix.option_classes.simulation_config import BoundarySettings
 
 # astronomix functions
 from astronomix._modules._sink_particles._sink_particle_dynamics import _tsc_offsets
+from astronomix._modules._sink_particles._sink_particle_helpers import _derived_widths
 from astronomix._modules._sink_particles._sink_particle_smoothing import (
     _cell_weights,
     _fraction_at_rate,
@@ -553,4 +556,32 @@ def test_point_mass_potential_has_finite_gradient_at_zero_distance(softening):
 
 # -------------------------------------------------------------
 # ================== ↑ Point-mass potential ↑ =================
+# -------------------------------------------------------------
+
+
+# -------------------------------------------------------------
+# ===================== ↓ Derived widths ↓ ====================
+# -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("check_width", [0.0, 0.07, 0.1, 0.5])
+def test_derived_widths_follow_the_check_width(check_width):
+    """β = 1 / ω and δ = ω, with the hard values β = ∞ and δ = 0 at ω = 0.
+
+    Args:
+        check_width: The check width ω.
+    """
+    widths = _derived_widths(SinkParticleConfig(check_width=check_width))
+    expected_sharpness = float("inf") if check_width == 0.0 else 1.0 / check_width
+    assert widths.sharing_sharpness == expected_sharpness, (
+        f"at ω = {check_width} the sharing sharpness is {widths.sharing_sharpness}, "
+        f"not {expected_sharpness}"
+    )
+    assert widths.merging_width == check_width, (
+        f"at ω = {check_width} the merging width is {widths.merging_width}, not ω"
+    )
+
+
+# -------------------------------------------------------------
+# ===================== ↑ Derived widths ↑ ====================
 # -------------------------------------------------------------

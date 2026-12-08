@@ -30,7 +30,10 @@ from astronomix._modules._sink_particles._sink_particle_formation import (
     _form_sink_particles,
     _minimum_image,
 )
-from astronomix._modules._sink_particles._sink_particle_helpers import _empty_sink_particles
+from astronomix._modules._sink_particles._sink_particle_helpers import (
+    _derived_widths,
+    _empty_sink_particles,
+)
 from astronomix._modules._sink_particles._sink_particle_merging import (
     EMPTIED_ACTIVATION,
     _merge_seeds,
@@ -202,7 +205,7 @@ def test_merging_is_continuous():
     sink_particle_config = config.sink_particle_config
     accretion_radius = sink_particle_config.accretion_radius_in_cells
     spatial_width = sink_particle_config.spatial_width_in_cells
-    merging_width = sink_particle_config.merging_width
+    merging_width = _derived_widths(sink_particle_config).merging_width
 
     distance_band = (accretion_radius, accretion_radius + spatial_width)
     _check_band(

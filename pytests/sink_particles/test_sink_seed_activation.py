@@ -42,6 +42,7 @@ from astronomix._modules._sink_particles._sink_particle_formation import (
     _slot_neighbourhood,
 )
 from astronomix._modules._sink_particles._sink_particle_helpers import (
+    _derived_widths,
     _empty_sink_particles,
 )
 
@@ -321,7 +322,7 @@ def test_proximity_factor_is_continuous_in_the_activation_ratio():
     falling continuously and monotonically in between, where ``jax.grad``
     agrees with a finite difference."""
     _, config, _, _ = _clump()
-    merging_width = config.sink_particle_config.merging_width
+    merging_width = _derived_widths(config.sink_particle_config).merging_width
     distance_squared = jnp.asarray([[(NEIGHBOUR_OFFSET_IN_CELLS[0] * CELL_SIZE) ** 2]])
     counts = jnp.asarray([[True]])
 

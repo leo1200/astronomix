@@ -31,7 +31,7 @@ momentum are conserved (Appendix B).
 After accretion, the velocity of every forming seed is tied to that of the
 gas of its cells (``_couple_to_gas``), which also conserves momentum.
 
-With every width at its hard limit (ω = ℓ = ε = 0, β = ∞), a cell passes or
+With every width at its hard limit (ω = ℓ = ε = 0, so that β = ∞), a cell passes or
 fails each check as in the hard scheme, a sink of activation 1 takes the
 whole excess of a cell that passes, and a cell within reach of several sinks
 goes to the one it is most bound to, ties going to the lowest slot.
@@ -75,6 +75,7 @@ from astronomix._modules._sink_particles._sink_particle_formation import (
     _step_over_activation_time,
 )
 from astronomix._modules._sink_particles._sink_particle_helpers import (
+    _derived_widths,
     _periodic_box,
     _polytropic_resolved_density,
 )
@@ -275,7 +276,7 @@ def _shares(
         The shares, shape (num_slots, num_offsets); 0 in cells that no slot
         reaches with g > 0.
     """
-    sharing_sharpness = config.sink_particle_config.sharing_sharpness
+    sharing_sharpness = _derived_widths(config.sink_particle_config).sharing_sharpness
     can_take = weight > 0.0
 
     if math.isinf(sharing_sharpness):
