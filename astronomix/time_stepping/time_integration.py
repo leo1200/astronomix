@@ -167,15 +167,19 @@ def _compiler_options(config: SimulationConfig, primitive_state, params: Simulat
     stays on with the kernels (no flux sweep in XLA) and under a caller's
     transformation, where the array form's out-of-bounds read of the open
     (N, 1, 1) case is not worked around.
+
+    ``primitive_state`` is the state array or a :class:`StateStruct` holding
+    it with the sink particles; the sinks count only in the check for tracers.
     """
+    gas_state = primitive_state.primitive_state if isinstance(primitive_state, StateStruct) else primitive_state
     riemann_flux = config.solver_mode == FINITE_DIFFERENCE and config.solver_config.scheme == RIEMANN_FLUX
-    if not (riemann_flux and primitive_state.dtype == jnp.float64 and jax.default_backend() == "gpu"):
+    if not (riemann_flux and gas_state.dtype == jnp.float64 and jax.default_backend() == "gpu"):
         return None
     if any(isinstance(leaf, jax.core.Tracer) for leaf in jax.tree_util.tree_leaves((primitive_state, params))):
         return None
-    stage_state = primitive_state
+    stage_state = gas_state
     if config.boundary_handling != PERIODIC_ROLL:
-        stage_state = jax.eval_shape(lambda state: _pad(state, config), primitive_state)
+        stage_state = jax.eval_shape(lambda state: _pad(state, config), gas_state)
     if _riemann_flux_pallas_supported(stage_state, config):
         return None
     return {"xla_disable_hlo_passes": "multi_output_fusion"}
