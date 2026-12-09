@@ -240,6 +240,8 @@ def _pallas_compiler_params(config: SimulationConfig):
 #      indexing wraps within the padded shape; the halo cells provide the
 #      correct neighbour values for the interior reads),
 #   4. strips the halo from the output.
+# A shard the kernel blocks would not tile is first extended on the right of
+# every split axis to a block multiple (``_shard_alignment``) and cut back.
 # With ``local_output`` the kernel writes the shard's cells only (no strip),
 # with ``separate_halos`` it also reads the halos apart from the shard (no pad).
 # ``shard_map_on_padded_shards`` exchanges once for a whole computation; the
@@ -850,6 +852,7 @@ def _pad_axis_with_halo(
     mesh_axis_name,
     num_devices,
     pairwise: bool = False,
+    aligning_cells: int = 0,
 ):
     """
     Pad ``array`` by ``padded_width`` cells on both sides of ``axis``: the
@@ -865,6 +868,8 @@ def _pad_axis_with_halo(
         num_devices: The number of devices along that mesh axis.
         pairwise: Exchange over disjoint neighbour pairs
             (``_pairwise_halos``) instead of permutes over the whole ring.
+        aligning_cells: Copies of the last plane appended after the right
+            padding (``_shard_alignment``), in the same concatenate.
 
     Returns:
         The padded local array.
@@ -887,7 +892,52 @@ def _pad_axis_with_halo(
     if right_padding is not None:
         pieces.append(right_padding)
 
+    aligning_padding = _local_edge_padding(pieces[-1], aligning_cells, axis, left=False)
+    if aligning_padding is not None:
+        pieces.append(aligning_padding)
+
     return jnp.concatenate(pieces, axis=axis)
+
+
+def _shard_alignment(tiled_extents, block_shape, split_axes) -> tuple:
+    """
+    The cells to append to every split axis of a shard so that the kernel
+    blocks tile it.
+
+    A kernel resolves its block on the extents it tiles (``_as_3tuple_block_shape``:
+    the largest powers of two that divide them, or the configured block when
+    those make a block smaller than a warp, which then does not tile). Under a
+    device mesh these are the extents of a shard, which need not be block
+    multiples: a grid with ghost cells has ``N + 2 * num_ghost_cells`` cells per
+    axis, so 1032 cells over four devices give 258 per shard. A kernel would
+    then leave the last cells of every shard unwritten (``extent // block``
+    programs), or ``_tiling_grid`` refuses it.
+
+    Returns no cells where the block given by the caller, resolved on the
+    shard as the kernels do, tiles it: the kernels resolve the configured block,
+    which is at least as large along every axis, so they tile it too, and such
+    a shard runs exactly as before. Otherwise every split axis grows to a
+    multiple of ``block_shape``, on which the kernels resolve at least that
+    block. The cells are appended on the right, beyond the halo: the halo
+    covers the stencil reach of every cell of the shard, so they never enter a
+    cell that is kept, and they are stripped from the outputs.
+
+    Args:
+        tiled_extents: The spatial extents the kernels tile on the shard.
+        block_shape: The block of the caller (resolved on the whole grid).
+        split_axes: The spatial axes the mesh splits.
+
+    Returns:
+        The appended cells per spatial axis.
+    """
+    num_spatial_dims = len(tiled_extents)
+    resolved = _as_3tuple_block_shape(block_shape, num_spatial_dims, spatial_shape=tiled_extents)
+    if all(extent % size == 0 for extent, size in zip(tiled_extents, resolved[:num_spatial_dims])):
+        return (0,) * num_spatial_dims
+    return tuple(
+        (-extent) % max(int(block_shape[axis]), 1) if axis in split_axes else 0
+        for axis, extent in enumerate(tiled_extents)
+    )
 
 
 def _pallas_call_sharded(
@@ -928,7 +978,13 @@ def _pallas_call_sharded(
         block_shape:
             Per-spatial-axis Pallas block size ``(bx, by, bz)``. The
             halo is rounded up to the nearest block multiple so the
-            padded shard remains block-divisible.
+            padded shard remains block-divisible. A shard that no block of
+            at least a warp tiles (e.g. 258 cells per shard of a grid with
+            ghost cells) is extended on the right of every split axis to a
+            multiple of this block and the extension is stripped again
+            (``_shard_alignment``); the kernels then write the extended shard
+            (with ``local_output`` its ``_shard_cells``). Not with
+            ``separate_halos``.
         num_state_outputs:
             Number of state-shape outputs of ``kernel_build_fn`` (1 for
             most kernels; more for kernels that return tuples of state-shaped
@@ -1023,11 +1079,26 @@ def _pallas_call_sharded(
         shard_shape = tuple(int(extent) for extent in state_arrays[0].shape[1:])
         halos = [[None] * ndim for _ in state_arrays]
 
+        # Cells appended to the split axes so that the kernel blocks tile the
+        # shard (``_shard_alignment``); none where they already do. With
+        # ``separate_halos`` the shard cannot grow (the kernels read across its
+        # edge into the separate halo arrays), so nothing is appended there.
+        split_axes = {array_axis - 1 for array_axis, _, _ in sharded_axes}
+        tiled_extents = tuple(
+            extent + (2 * shape_halo[axis] if axis in split_axes else 0)
+            for axis, extent in enumerate(shard_shape)
+        )
+        alignment = (0,) * ndim
+        if not separate_halos:
+            alignment = _shard_alignment(tiled_extents, block_shape_3d[:ndim], split_axes)
+        unpadded_alignment = [[0] * ndim for _ in state_arrays]
+
         for array_axis, mesh_axis_name, num_devices in sharded_axes:
             spatial_axis = array_axis - 1
             for input_index, array in enumerate(state_arrays):
                 padded_width = padded_halos[input_index][spatial_axis]
                 if padded_width <= 0:
+                    unpadded_alignment[input_index][spatial_axis] = alignment[spatial_axis]
                     continue
                 if separate_halos:
                     halos[input_index][spatial_axis] = _exchanged_halos(
@@ -1042,9 +1113,18 @@ def _pallas_call_sharded(
                     mesh_axis_name,
                     num_devices,
                     pairwise=pairwise,
+                    aligning_cells=alignment[spatial_axis],
                 )
 
-        shard = (shard_shape, tuple(map(tuple, halos)) if separate_halos else None) if local_output else None
+        # The aligning cells of the axes along which an input gets no halo.
+        for input_index, cells in enumerate(unpadded_alignment):
+            if any(cells):
+                state_arrays[input_index] = jnp.pad(
+                    state_arrays[input_index], [(0, 0)] + [(0, count) for count in cells], mode="edge"
+                )
+
+        aligned_shard_shape = tuple(extent + cells for extent, cells in zip(shard_shape, alignment))
+        shard = (aligned_shard_shape, tuple(map(tuple, halos)) if separate_halos else None) if local_output else None
         # Re-enter the wrapper with mesh=None so the recursive
         # ``kernel_build_fn`` call goes through the no-wrap path. Without
         # this, a kernel that calls ``_pallas_call_sharded`` from its body
@@ -1053,19 +1133,20 @@ def _pallas_call_sharded(
             out = kernel_build_fn(*state_arrays, *replicated_args)
 
         def strip_halo(output, kept_halo):
-            """Remove all but ``kept_halo`` of the padding from one output."""
+            """Remove all but ``kept_halo`` of the padding (and the aligning cells) from one output."""
             for array_axis, _, _ in sharded_axes:
                 spatial_axis = array_axis - 1
                 if spatial_axis >= len(shape_halo):
                     continue
                 stripped_width = shape_halo[spatial_axis] - kept_halo[spatial_axis]
-                if stripped_width <= 0:
+                aligning_cells = alignment[spatial_axis]
+                if stripped_width <= 0 and aligning_cells == 0:
                     continue
                 size = output.shape[array_axis]
                 output = jax.lax.slice_in_dim(
                     output,
                     stripped_width,
-                    size - stripped_width,
+                    size - stripped_width - aligning_cells,
                     axis=array_axis,
                 )
             return output
