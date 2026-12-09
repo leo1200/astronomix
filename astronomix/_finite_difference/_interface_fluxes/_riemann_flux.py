@@ -1972,7 +1972,7 @@ def interface_flux(
     def pallas_backward(inputs, parameters, flux_cotangent):
         """
         The cotangents of (state, face field, reference step, eta, fall) from
-        the adjoint kernels (``params`` are constants of the derivative): of
+        the adjoint kernels (``params``: ``parameters_backward``): of
         the configured scheme or, with ``ad_smooth_sibling``, of the sibling,
         whose two sensors are formed here in the array form and whose
         cotangents go back to the state through it.
@@ -2000,6 +2000,21 @@ def interface_flux(
             sensor_bar = sensor_bar.reshape(inputs[4].shape)
         return state_bar, field_bar, step_bar, compression_bar.reshape(compression.shape), sensor_bar
 
+    def parameters_backward(inputs, parameters, flux_cotangent):
+        """
+        The cotangent of ``params`` (the gas constants and floors), which the
+        adjoint kernels do not carry: the VJP of the array form that gives the
+        derivative (the configured scheme's, or with ``ad_smooth_sibling`` the
+        sibling's) with respect to ``params`` alone. Runs only when ``params``
+        are differentiated.
+        """
+        derivative_branch = sibling_branch if straight_through else native_branch
+        return kernel_parameters_cotangent(
+            lambda parameter_values: derivative_branch(*inputs, parameter_values),
+            parameters,
+            flux_cotangent,
+        )
+
     backward = config.differentiation_mode == BACKWARDS and config.backend_config.pallas_adjoint
     if backward and (not straight_through or sibling_adjoint_kernels_selected(conserved_state, config)):
         # reverse mode through the adjoint kernels
@@ -2008,6 +2023,7 @@ def interface_flux(
             params,
             pallas_forward=lambda inputs, parameters: pallas_branch(*inputs, parameters),
             pallas_backward=pallas_backward,
+            aux_backward=parameters_backward,
         )
     if straight_through:
         # the kernels compute the values, the derivative is the one of the sibling's array form
@@ -2018,7 +2034,11 @@ def interface_flux(
 
 # The kernel module is the compiled form of this module and is imported at the
 # bottom, as everywhere in the package.
-from astronomix._pallas_helpers import diffable_pallas_call_n, pallas_vjp_call  # noqa: E402
+from astronomix._pallas_helpers import (  # noqa: E402
+    diffable_pallas_call_n,
+    kernel_parameters_cotangent,
+    pallas_vjp_call,
+)
 from astronomix._finite_difference._interface_fluxes._riemann_flux_pallas import (  # noqa: E402
     _interface_flux_pallas,
     _interface_flux_vjp_pallas,

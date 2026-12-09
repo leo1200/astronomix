@@ -102,17 +102,69 @@ def _superbee(a, b):
 # -------------------------------------------------------------
 
 
-def _van_leer_half_difference(difference_left, difference_right):
-    """
-    Half the van Leer (harmonic mean) limited difference, ``Δ_L Δ_R / (Δ_L + Δ_R)``
-    where the one-sided differences agree in sign, zero otherwise (AthenaPK:
-    ``plm_simple.hpp``).
-    """
+def _van_leer_half_difference_value(difference_left, difference_right):
+    """The value of ``_van_leer_half_difference`` (no derivative rule)."""
     difference_product = difference_left * difference_right
     is_monotone = difference_product > 0.0
     # The denominator is guarded so that the discarded branch stays finite.
     safe_sum = jnp.where(is_monotone, difference_left + difference_right, 1.0)
     return jnp.where(is_monotone, difference_product / safe_sum, 0.0)
+
+
+@jax.custom_jvp
+def _van_leer_half_difference(difference_left, difference_right):
+    """
+    Half the van Leer (harmonic mean) limited difference, ``Δ_L Δ_R / (Δ_L + Δ_R)``
+    where the one-sided differences agree in sign, zero otherwise (AthenaPK:
+    ``plm_simple.hpp``).
+
+    The function has a kink where one of the two differences vanishes: on the
+    monotone side its derivative with respect to that difference is one, on the
+    other side zero. Mirror-symmetric data (a sine with pairwise equal
+    neighbours, a profile centred on a cell face) put cells exactly on it, and
+    then only the rounding error of the "equal" neighbours would pick the branch
+    that automatic differentiation takes; that error depends on how XLA compiled
+    the step, so a gradient through the checkpointed time loop would change with
+    the number of checkpoints (a recomputed step rounds differently from the
+    forward pass). The derivative rule (``_van_leer_half_difference_jvp``)
+    averages the two branches there.
+    """
+    return _van_leer_half_difference_value(difference_left, difference_right)
+
+
+@_van_leer_half_difference.defjvp
+def _van_leer_half_difference_jvp(primals, tangents):
+    """
+    The derivative of the branch where the smaller of ``|Δ_L|``, ``|Δ_R|``
+    exceeds ``eps^(1/4)`` times the larger (as before); where it does not, one
+    difference is zero up to rounding and the tangent is the mean of the two
+    branches' tangents, half the monotone branch's, for either sign of the
+    product. That is the derivative a central finite difference measures at the
+    kink, and it does not depend on the rounding. Where both differences vanish
+    the tangent stays zero. The value is unchanged bit for bit.
+    """
+    difference_left, difference_right = primals
+    tangent_left, tangent_right = tangents
+    value = _van_leer_half_difference_value(difference_left, difference_right)
+    magnitude_left = jnp.abs(difference_left)
+    magnitude_right = jnp.abs(difference_right)
+    larger = jnp.maximum(magnitude_left, magnitude_right)
+    smaller = jnp.minimum(magnitude_left, magnitude_right)
+    # eps^(1/4): 1.2e-4 in float64, 1.9e-2 in float32 (rounding ties reach 1e-8 and 1e-2 of the larger difference)
+    tolerance = jnp.finfo(jnp.result_type(difference_left)).eps ** 0.25
+    at_kink = (larger > 0.0) & (smaller <= tolerance * larger)
+    # The arms are typed tiles: a select between two bare literals would enter the Pallas/Triton lowering of the
+    # adjoint kernels (``_stage_adjoint_pallas.py``) as the default float type.
+    one = jnp.ones_like(difference_left)
+    zero = jnp.zeros_like(difference_left)
+    weight = jnp.where(at_kink, 0.5 * one, jnp.where(difference_left * difference_right > 0.0, one, zero))
+    # The monotone branch: d/dΔ_L = Δ_R² / (Δ_L + Δ_R)², d/dΔ_R = Δ_L² / (Δ_L + Δ_R)².
+    safe_sum = jnp.where(weight > 0.0, difference_left + difference_right, 1.0)
+    tangent = weight * (
+        (difference_right / safe_sum) ** 2 * tangent_left
+        + (difference_left / safe_sum) ** 2 * tangent_right
+    )
+    return value, tangent
 
 
 def _van_leer_slopes(cell_minus, cell, cell_plus):
