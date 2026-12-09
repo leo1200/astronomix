@@ -821,12 +821,79 @@ Design notes worth keeping:
 - **AD**: `diffable_pallas_call_n` with *all traced values as primals*
   (including `params` — closing over traced values inside a `custom_jvp`
   raises "No constant handler for DynamicJaxprTracer" under `jax.grad`).
-  Pallas and native gradients agree to 1e-15.
+  Pallas and native gradients agree to 1e-15. The reverse mode with
+  `BackendConfig.pallas_adjoint` takes the adjoint kernels instead (§4.8).
 
 Performance and validation against AthenaPK:
 `examples/scripts/validation/athenapk_vl2/README.md` (A100: 2.0–10× faster
 than AthenaPK per step from 33.6 M down to 8 k cells, 3.1× time to solution
 at N=128 with identical L1 errors).
+
+### 4.8 VL2-FV adjoint kernels (`BackendConfig.pallas_adjoint`) — DONE
+
+`_finite_volume/_stage_adjoint_pallas.py`. The transposed native tangent of a
+stage is memory bound (some 100–200 XLA kernels per step over whole
+state-sized arrays) and holds the tape of every face intermediate, so the
+forward kernel's speed never reaches the backward. With
+`differentiation_mode=BACKWARDS` and `pallas_adjoint` the stage is a
+`jax.custom_vjp` (`_stage_pallas._stage_with_adjoint_kernels`; residuals: the
+inputs and the final flux-correction mask) whose rule is three kernels:
+
+- **cell kernel**: recomputes the flux difference exactly as the forward
+  kernel (the shared building blocks of `_stage_pallas.py`; no `jax.vjp` there,
+  so the face values die and the registers stay at the forward's), then
+  `jax.vjp` of the pointwise tail (update, psi damping, conversion) against the
+  output cotangent: `Dbar`, the base-state cotangent and per-cell parts of the
+  scalar cotangents (scalars enter as tiles; summed outside).
+- **face kernel** (per axis): every face once, `Fbar = Dbar_k - Dbar_{k+1}`,
+  `jax.vjp` of the Riemann flux with respect to the two face states and a `c_h`
+  tile. Writes `Lbar, Rbar` (2 `num_vars` rows).
+- **gather kernel** (per axis, in place via `input_output_aliases`): a cell
+  collects the `jax.vjp` of the reconstructions of itself and its two
+  neighbours (`_limited_slopes`, with the custom_jvp of the van Leer limiter).
+
+Lessons: (1) a tape-free adjoint is cheap when the forward can be recomputed
+without differentiating it (the cell kernel), and the expensive vjp is split
+at its natural seam (face states) so each face is differentiated once; (2)
+gather, never scatter: every kernel writes only its own cells; (3) the
+non-differentiable selections (flux-correction mask) are residuals, and the
+variants that evaluate the LLF fluxes as well run under a `lax.cond` on
+"any cell flagged"; (4) the ghost-cell layout runs on the padded state
+extended by edge copies (the output cotangent is zero outside the interior, so
+faces between non-interior cells get zero cotangents) instead of a second
+kernel family; (5) a `jnp.where` of two bare literals inside a custom_jvp rule
+that a kernel differentiates must have typed arms (the f64 Triton lowering);
+(6) the physical constants (gamma, the floors, the barotropic law) are not in
+the kernels. The `custom_vjp` is defined with `symbolic_zeros=True`, so its
+forward rule sees which inputs are perturbed: a gradient with respect to the
+state runs the kernels only, and only when gamma or a gas constant the
+kernels read (`KERNEL_PARAMETER_FIELDS`) is differentiated does the backward
+add their cotangents from the VJP of the native stage with respect to them
+alone (`_native_parameter_cotangents`); other fields of `params` (a network in
+`per_step_update_params`) never trigger it. A
+zero cotangent there would be a silent, plausible-looking wrong gradient (the
+parameters also act outside the stage). The Riemann-flux scheme does the same
+through `pallas_vjp_call(..., aux_backward=...)`; the WENO adjoint kernels,
+which have no such path, raise.
+On a device mesh every kernel runs through `_pallas_call_sharded` with its own
+input halos; the kernels resolve their own block (the configured one where it
+tiles the cells they write, else the default), since in the ghost-cell layout
+they tile the extended padded grid, not the forward kernel's interior.
+
+Measured on a GH200 (float32, `ATHENAPK_VL2` MHD, one step's gradient):
+
+| N | backward, native tangent | backward, adjoint kernels | gradient memory, native | adjoint kernels |
+|---|---|---|---|---|
+| 64³ | 4.03 ms | 0.55 ms (7.3×) | 439 MB | 82 MB (5.4×) |
+| 128³ | 27.1 ms | 3.88 ms (7.0×) | 5.91 GB | 0.68 GB (8.6×) |
+| 256³ | 197 ms | 28.5 ms (6.9×) | 51.5 GB | 5.9 GB (8.7×) |
+
+(the forward step is 0.25 / 1.05 / 7.1 ms). End to end, 20 adaptive steps
+with 5 checkpoints at 128³: 0.94 s → 0.15 s and 13.5 GB → 1.5 GB. The
+cotangents equal the native VJP to 7e-16 in float64 and 3e-7 in float32; the
+gradient through the checkpointed loop does not depend on the checkpoint
+count (bitwise). The adjoint program compiles about 1.5× longer than the
+native tangent (more Triton kernels: mask variants × axes × stages).
 
 ---
 
@@ -949,6 +1016,7 @@ happens.  The ``pallasify`` skill must enforce this — see its
 | `astronomix/option_classes/simulation_config.py` | `backend`, `pallas_block_shape`, `pallas_use_triton`, `pallas_interpret`, `pallas_num_warps`, `pallas_ct`, `donate_state`, `time_integrator` knobs. |
 | `tests/pallas/sedov3D.py` | The canonical hydro Pallas benchmark — produces the figure + memory/runtime printout. |
 | `astronomix/_finite_volume/_stage_pallas.py` | FV VL2 stage kernels (AthenaPK's scheme; §4.7). Native counterpart: `_stage.py`; dispatch: `_integrators.py`. |
+| `astronomix/_finite_volume/_stage_adjoint_pallas.py` | Adjoint kernels of the FV stage (`pallas_adjoint`; §4.8). |
 | `pytests/mhd/test_alfven_wave_3d.py` | MHD convergence test (3D CP Alfvén wave, N=8..128, both FV and FD).  Acceptance gate for MHD Pallas changes — L1 error must match the NATIVE backend to machine precision. |
 
 ---
