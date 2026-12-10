@@ -1,33 +1,29 @@
 """
 Building blocks of the smooth sink formation and accretion: a smooth step for
-the checks, a soft minimum and maximum, the radial weight of the accretion
+the checks, a soft maximum, the radial weight of the accretion
 radius, the cell weights that read a cell quantity at a sink, the point-mass
 potential of the bound check, the fraction taken over a step at a rate in
 time, and a division guarded against a zero denominator.
 
-Each block has a width or a sharpness, a static configuration value. Its
-formula divides by the width, so the hard case (width 0, sharpness ∞) is a
-separate branch, chosen at trace time. The hard branch is the limit of the
-formula, except where a docstring names a difference: there it follows the
-hard checks of Federrath et al. (2010) as the rest of the sink code applies
-them.
+The width of each block is a static configuration value. Its formula divides
+by the width, so the hard case (width 0) is a separate branch, chosen at trace
+time. The hard branch is the limit of the formula, except where a docstring
+names a difference: there it follows the hard checks of Federrath et al.
+(2010) as the rest of the sink code applies them.
 
 Distances enter squared, so that the derivatives stay finite where a distance
 is 0.
 """
 
+# numerics
+import numpy as np
+
 # jax
 import jax
 import jax.numpy as jnp
 
-# astronomix containers
-from astronomix.option_classes.simulation_config import SimulationConfig
-
 # astronomix functions
-from astronomix._modules._sink_particles._sink_particle_dynamics import _tsc_offsets
-from astronomix._modules._sink_particles._sink_particle_helpers import (
-    _interior_cell_indices,
-)
+from astronomix._fluid_equations._eigen_mhd_baro import zero_safe_sqrt
 
 
 def _smooth_step(x: jax.Array, width: float) -> jax.Array:
@@ -53,82 +49,6 @@ def _smooth_step(x: jax.Array, width: float) -> jax.Array:
     return scaled * scaled * (3.0 - 2.0 * scaled)
 
 
-def _safe_distance(distance_squared: jax.Array) -> jax.Array:
-    """
-    The distance from its square, with a derivative of 0 instead of NaN where
-    the distance is 0.
-
-    Args:
-        distance_squared: The squared distance.
-
-    Returns:
-        The distance.
-    """
-    is_positive = distance_squared > 0.0
-    return jnp.where(
-        is_positive,
-        jnp.sqrt(jnp.where(is_positive, distance_squared, 1.0)),
-        0.0,
-    )
-
-
-def _soft_minimum(
-    values: jax.Array,
-    weights: jax.Array,
-    check_width: float,
-    temperature_scale: jax.Array,
-) -> jax.Array:
-    """
-    The soft minimum over the last axis,
-
-        min_T[f] = Σ k f e^(−f/T) / Σ k e^(−f/T),
-
-    with weights k and the temperature T = ω × ``temperature_scale``.
-
-    Being a weighted average of the values, it never lies below their
-    minimum. The minimum is subtracted from the exponent (with its derivative
-    stopped), so the largest exponential is 1. Cells are left out by a weight
-    of 0, and their values are not read, even when infinite.
-
-    Args:
-        values: The values f, shape (..., n).
-        weights: The weights k ≥ 0, shape (..., n).
-        check_width: The width ω, static. At 0, the result is the minimum
-            over the cells with k > 0.
-        temperature_scale: The scale of the temperature, shape (...), e.g.
-            c_s². Where the temperature is 0, the result is the minimum over
-            the cells with k > 0, the limit T → 0.
-
-    Returns:
-        The soft minimum, shape (...); 0 where every weight is 0.
-    """
-    is_included = weights > 0.0
-    any_included = jnp.any(is_included, axis=-1)
-    minimum = jnp.where(
-        any_included,
-        jnp.min(jnp.where(is_included, values, jnp.inf), axis=-1),
-        0.0,
-    )
-    if check_width == 0.0:
-        return minimum
-
-    reference = jax.lax.stop_gradient(minimum)
-    included_values = jnp.where(is_included, values, reference[..., None])
-    temperature = check_width * temperature_scale
-    has_temperature = temperature > 0.0
-    safe_temperature = jnp.where(has_temperature, temperature, 1.0)
-    boltzmann_weights = weights * jnp.exp(
-        -(included_values - reference[..., None]) / safe_temperature[..., None]
-    )
-    normalization = jnp.sum(boltzmann_weights, axis=-1)
-    safe_normalization = jnp.where(normalization > 0.0, normalization, 1.0)
-    soft_minimum = (
-        jnp.sum(boltzmann_weights * included_values, axis=-1) / safe_normalization
-    )
-    soft_minimum = jnp.where(normalization > 0.0, soft_minimum, 0.0)
-    return jnp.where(has_temperature, soft_minimum, minimum)
-
-
 def _soft_maximum(
     values: jax.Array,
     weights: jax.Array,
@@ -136,20 +56,45 @@ def _soft_maximum(
     temperature_scale: jax.Array,
 ) -> jax.Array:
     """
-    The soft maximum over the last axis, max_T[f] = −min_T[−f]: the soft
-    minimum (``_soft_minimum``) at the temperature −T.
+    The soft maximum over the last axis,
+
+        max_T[f] = Σ k f e^(f/T) / Σ k e^(f/T),
+
+    with weights k and the temperature T = ω × ``temperature_scale``.
+
+    Being a weighted average of the values, it never lies above their
+    maximum. The maximum is subtracted from the exponent (with its derivative
+    stopped), so the largest exponential is 1. Cells are left out by a weight
+    of 0, and their values are not read, even when infinite.
 
     Args:
         values: The values f, shape (..., n).
         weights: The weights k ≥ 0, shape (..., n).
         check_width: The width ω, static. At 0, the result is the maximum
             over the cells with k > 0.
-        temperature_scale: The scale of the temperature, shape (...).
+        temperature_scale: The scale of the temperature, above 0, shape
+            (...), e.g. c_s².
 
     Returns:
         The soft maximum, shape (...); 0 where every weight is 0.
     """
-    return -_soft_minimum(-values, weights, check_width, temperature_scale)
+    is_included = weights > 0.0
+    maximum = jnp.where(
+        jnp.any(is_included, axis=-1),
+        jnp.max(jnp.where(is_included, values, -jnp.inf), axis=-1),
+        0.0,
+    )
+    if check_width == 0.0:
+        return maximum
+
+    reference = jax.lax.stop_gradient(maximum)[..., None]
+    included_values = jnp.where(is_included, values, reference)
+    temperature = check_width * temperature_scale[..., None]
+    boltzmann_weights = weights * jnp.exp((included_values - reference) / temperature)
+    return _safe_divide(
+        jnp.sum(boltzmann_weights * included_values, axis=-1),
+        jnp.sum(boltzmann_weights, axis=-1),
+    )
 
 
 def _radial_weight(
@@ -171,7 +116,7 @@ def _radial_weight(
     Returns:
         The weight, with the shape of ``distance_squared``.
     """
-    distance = _safe_distance(distance_squared)
+    distance = zero_safe_sqrt(distance_squared)
     if width == 0.0:
         return (distance <= accretion_radius).astype(jnp.result_type(distance))
     return _smooth_step(accretion_radius - distance, width)
@@ -207,7 +152,7 @@ def _safe_divide(numerator: jax.Array, denominator: jax.Array) -> jax.Array:
 
     The derivative is (dn − q dd) / d with q = n / d, which never squares the
     denominator: a denominator whose square underflows, such as the mass of
-    a seed that takes a share e^(−β η) of its gas, still has an exact,
+    a seed that takes a share e^(−η/ω) of its gas, still has an exact,
     finite derivative.
 
     Args:
@@ -235,11 +180,11 @@ def _safe_divide_jvp(primals, tangents):
 
 def _cell_weights(
     position: jax.Array,
-    grid_shape: tuple,
-    config: SimulationConfig,
+    offsets: np.ndarray,
+    is_real_cell: jax.Array,
+    grid_spacing: float,
     spatial_width_in_cells: float,
-    offsets=None,
-) -> tuple[tuple, jax.Array]:
+) -> jax.Array:
     """
     The cell weights h of the cells around each sink: 1 on the cell that
     contains the sink, passing smoothly to a neighbouring cell within ½ ℓ cells
@@ -254,36 +199,26 @@ def _cell_weights(
 
     Args:
         position: The sink positions, shape (num_sinks, 3).
-        grid_shape: The shape of a (padded) field.
-        config: The simulation configuration.
+        offsets: The integer offsets (i, j, k) of the cells, from the cell
+            that contains the sink, shape (num_offsets, 3).
+        is_real_cell: Whether each cell is a real cell, shape (num_sinks,
+            num_offsets).
+        grid_spacing: The grid spacing Δx.
         spatial_width_in_cells: The width ℓ, in [0, 1], static. At 0, the
             weight is 1 on the cell that contains the sink, found with
             ``floor`` as in the motion and the accretion of the sinks, and 0
             elsewhere; on a face the sink belongs to the upper cell, where the
             limit of the formula would give 0 to both.
-        offsets: The integer offsets (i, j, k) of the cells, from the cell
-            that contains the sink, shape (num_offsets, 3); by default the 27
-            offsets of ``_tsc_offsets``.
 
     Returns:
-        ``(cell_indices, weights)``: a tuple of three integer index arrays into
-        the padded field, and the weights, each of shape (num_sinks,
-        num_offsets).
+        The weights, shape (num_sinks, num_offsets).
     """
-    if offsets is None:
-        offsets = _tsc_offsets()
-
-    scaled_position = position / config.grid_spacing
-    containing_cell = jnp.floor(scaled_position)
-    offset_from_cell_center = scaled_position - (containing_cell + 0.5)
-
     if spatial_width_in_cells == 0.0:
-        weights = jnp.broadcast_to(
-            jnp.all(offsets == 0, axis=-1).astype(position.dtype),
-            (position.shape[0], offsets.shape[0]),
-        )
+        weights = jnp.all(offsets == 0, axis=-1).astype(position.dtype)
     else:
-        # The offset of the sink from each cell centre along each axis, in
+        scaled_position = position / grid_spacing
+        offset_from_cell_center = scaled_position - (jnp.floor(scaled_position) + 0.5)
+        # The distance of the sink from each cell centre along each axis, in
         # cells, shape (num_sinks, num_offsets, 3).
         distance_to_centers = jnp.abs(
             offset_from_cell_center[:, None, :] - offsets[None, :, :]
@@ -295,13 +230,7 @@ def _cell_weights(
             ),
             axis=-1,
         )
-
-    cell_indices, _, is_real_cell = _interior_cell_indices(
-        containing_cell.astype(jnp.int32)[:, None, :] + offsets[None, :, :],
-        grid_shape,
-        config,
-    )
-    return cell_indices, jnp.where(is_real_cell, weights, 0.0)
+    return jnp.where(is_real_cell, weights, 0.0)
 
 
 def _point_mass_potential(

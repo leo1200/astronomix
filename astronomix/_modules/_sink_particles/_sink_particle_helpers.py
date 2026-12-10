@@ -1,16 +1,14 @@
 """
 Helpers shared by the sink particle modules: the slot arrays (empty slots,
-padding of the sinks passed into a run, the error when the slots run out),
-the widths derived from the check width, the cell offsets of a control
-volume and of the cells within reach of a sink, the squared sound speed and
-the density threshold (Federrath et al. 2010, ApJ 713, 269, Eq. 32), the
-mapping of cell indices across the box boundaries, the fixed-length list of
-cells, and the energies of the gas in a control volume.
+padding of the sinks passed into a run, the error when the slots run out), the
+cell offsets within a radius, the squared sound speed and the density
+threshold (Federrath et al. 2010, ApJ 713, 269, Eq. 32), the mapping of cell
+indices, separations and positions across the box boundaries, the reach of a
+seed, the fixed-length list of cells, a sink that takes in mass, and the
+energies of the gas in a control volume.
 """
 
 # general
-import inspect
-import math
 from typing import NamedTuple
 
 # numerics
@@ -19,20 +17,8 @@ import numpy as np
 # jax
 import jax
 import jax.numpy as jnp
+from jax import shard_map
 from jax.sharding import PartitionSpec
-
-try:  # the stable alias (newer jax)
-    from jax import shard_map as _shard_map
-except ImportError:  # pragma: no cover - older jax
-    from jax.experimental.shard_map import shard_map as _shard_map
-
-# The keyword that turns off shard_map's check that an output is the same on
-# every device, which it cannot infer through the collectives used below.
-_NO_REPLICATION_CHECK = (
-    {"check_vma": False}
-    if "check_vma" in inspect.signature(_shard_map).parameters
-    else {"check_rep": False}
-)
 
 # astronomix helpers
 from astronomix._pallas_helpers import _current_pallas_mesh
@@ -46,7 +32,6 @@ from astronomix.option_classes.simulation_config import (
 )
 
 # astronomix containers
-from astronomix._modules._sink_particles._sink_particle_options import SinkParticleConfig
 from astronomix.data_classes.simulation_state_struct import SinkParticles
 from astronomix.option_classes.simulation_config import SimulationConfig
 from astronomix.option_classes.simulation_params import SimulationParams
@@ -54,6 +39,10 @@ from astronomix.variable_registry.registered_variables import RegisteredVariable
 
 # astronomix functions
 from astronomix._fluid_equations._equation_of_state import sound_speed_squared
+from astronomix._modules._sink_particles._sink_particle_smoothing import (
+    _radial_weight,
+    _safe_divide,
+)
 
 
 def _raise_sink_slots_full(num_discarded, max_num_sinks):
@@ -173,94 +162,40 @@ def _pad_sink_particles(
     )
 
 
-class DerivedWidths(NamedTuple):
-    """The widths of the sink scheme that follow from the check width ω."""
-
-    #: β = 1 / ω, of the sharing of a cell's gas between the seeds that can
-    #: accrete it; ∞ at ω = 0.
-    sharing_sharpness: float
-
-    #: δ = ω, of the merging of a seed into a more active one and of the
-    #: release of a seed by a neighbour in f_prox.
-    merging_width: float
-
-
-def _derived_widths(sink_particle_config: SinkParticleConfig) -> DerivedWidths:
+def _cube_offsets(reach: int) -> np.ndarray:
     """
-    β and δ from the check width ω of the configuration.
-
-    β = 1 / ω makes the sharing weight e^(−β η) fall by a factor e over the
-    energy ω c_s² over which the potential-minimum check falls from 1 to 0.
-    Both are computed here at every use rather than stored in the
-    configuration, so that they always follow its current ω.
+    The integer cell offsets (i, j, k) with each entry from −reach to +reach.
+    They are static, so they are computed with NumPy at trace time.
 
     Args:
-        sink_particle_config: The sink particle configuration.
+        reach: The largest offset along an axis.
 
     Returns:
-        β and δ.
+        The offsets, shape ((2 reach + 1)³, 3).
     """
-    check_width = sink_particle_config.check_width
-    return DerivedWidths(
-        sharing_sharpness=math.inf if check_width == 0.0 else 1.0 / check_width,
-        merging_width=check_width,
-    )
+    offset_range = np.arange(-reach, reach + 1)
+    return np.stack(
+        np.meshgrid(offset_range, offset_range, offset_range, indexing="ij"),
+        axis=-1,
+    ).reshape(-1, 3)
 
 
-def _control_volume_offsets(config: SimulationConfig) -> np.ndarray:
+def _offsets_within(radius_in_cells: float) -> np.ndarray:
     """
-    Integer cell offsets (i, j, k) of the control volume around a cell.
-
-    The control volume holds every cell whose centre lies within the accretion
-    radius of the central cell, i.e. i² + j² + k² ≤ (r_acc / Δx)² (Federrath et
-    al. 2010, Eq. 3). The offsets are computed with NumPy at trace time, since
-    they only depend on the static configuration.
+    The integer cell offsets (i, j, k) with i² + j² + k² ≤ radius². For the
+    accretion radius these are the cells of a control volume (Federrath et
+    al. 2010, Eq. 3).
 
     Args:
-        config: The simulation configuration.
+        radius_in_cells: The radius in cells. An accretion radius must be the
+            configuration value itself: r_acc / Δx can round an integer
+            radius down, which loses the cells at that distance.
 
     Returns:
         The offsets, shape (num_offsets, 3), with (0, 0, 0) among them.
     """
-    radius_in_cells = config.sink_particle_config.accretion_radius_in_cells
-    max_offset = int(np.floor(radius_in_cells))
-    offset_range = np.arange(-max_offset, max_offset + 1)
-    offsets = np.stack(
-        np.meshgrid(offset_range, offset_range, offset_range, indexing="ij"),
-        axis=-1,
-    ).reshape(-1, 3)
-    inside_control_volume = np.sum(offsets**2, axis=-1) <= radius_in_cells**2
-    return offsets[inside_control_volume]
-
-
-def _accretion_offsets(config: SimulationConfig) -> np.ndarray:
-    """
-    Integer cell offsets (i, j, k), from the cell containing a sink, of every
-    cell that can lie within the accretion radius of that sink.
-
-    A sink can sit anywhere inside its cell, at most √3/2 cells from the cell
-    centre, so the offsets are those with i² + j² + k² ≤ (r_acc/Δx + √3/2)².
-    Whether a cell is actually within r_acc is checked per sink. The offsets
-    are computed with NumPy at trace time, since they only depend on the
-    static configuration.
-
-    Args:
-        config: The simulation configuration.
-
-    Returns:
-        The offsets, shape (num_offsets, 3), with (0, 0, 0) among them.
-    """
-    reach_in_cells = (
-        config.sink_particle_config.accretion_radius_in_cells + 0.5 * np.sqrt(3.0)
-    )
-    max_offset = int(np.floor(reach_in_cells))
-    offset_range = np.arange(-max_offset, max_offset + 1)
-    offsets = np.stack(
-        np.meshgrid(offset_range, offset_range, offset_range, indexing="ij"),
-        axis=-1,
-    ).reshape(-1, 3)
-    within_reach = np.sum(offsets**2, axis=-1) <= reach_in_cells**2
-    return offsets[within_reach]
+    offsets = _cube_offsets(int(np.floor(radius_in_cells)))
+    return offsets[np.sum(offsets**2, axis=-1) <= radius_in_cells**2]
 
 
 def _sound_speed_squared(
@@ -411,6 +346,48 @@ def _periodic_box(config: SimulationConfig) -> tuple[np.ndarray, np.ndarray]:
     return is_periodic, box_length
 
 
+def _minimum_image(
+    separation: jax.Array,
+    config: SimulationConfig,
+) -> jax.Array:
+    """
+    Separations taken to the nearest periodic copy along periodic axes.
+
+    Args:
+        separation: The separations, with the three components on the last
+            axis.
+        config: The simulation configuration.
+
+    Returns:
+        The separations, with the shape of ``separation``.
+    """
+    is_periodic, box_length = _periodic_box(config)
+    return jnp.where(
+        is_periodic,
+        separation - box_length * jnp.round(separation / box_length),
+        separation,
+    )
+
+
+def _wrap_into_box(position: jax.Array, config: SimulationConfig) -> jax.Array:
+    """
+    Positions wrapped back into the box along periodic axes.
+
+    Args:
+        position: The positions, shape (..., 3).
+        config: The simulation configuration.
+
+    Returns:
+        The positions, with the shape of ``position``.
+    """
+    is_periodic, box_length = _periodic_box(config)
+    return jnp.where(
+        is_periodic,
+        jnp.mod(position, jnp.asarray(box_length, dtype=position.dtype)),
+        position,
+    )
+
+
 def _interior_cell_indices(
     interior_index: jax.Array,
     grid_shape: tuple,
@@ -454,6 +431,28 @@ def _interior_cell_indices(
         interior_index[..., axis] + num_ghost_cells for axis in range(3)
     )
     return cell_indices, interior_index, is_real_cell
+
+
+def _reach_weight(distance_squared: jax.Array, config: SimulationConfig) -> jax.Array:
+    """
+    The weight K(d − ℓ Δx) with which a seed reaches another one: 1 within
+    r_acc, 0 beyond r_acc + ℓ Δx, smooth in between.
+
+    Args:
+        distance_squared: The squared distance d².
+        config: The simulation configuration.
+
+    Returns:
+        The weight, with the shape of ``distance_squared``.
+    """
+    sink_particle_config = config.sink_particle_config
+    spatial_width = sink_particle_config.spatial_width_in_cells * config.grid_spacing
+    accretion_radius = sink_particle_config.accretion_radius_in_cells * config.grid_spacing
+    return _radial_weight(
+        distance_squared,
+        accretion_radius + spatial_width,
+        spatial_width,
+    )
 
 
 def _collect_candidates(
@@ -545,13 +544,73 @@ def _collect_candidates(
         )
         return candidate_indices, num_candidates_found
 
-    return _shard_map(
+    # shard_map cannot tell that the gathered list is the same on every device,
+    # so its check is off.
+    return shard_map(
         _local_list,
         mesh=named_mesh,
         in_specs=(PartitionSpec(*axis_names),),
         out_specs=(PartitionSpec(), PartitionSpec()),
-        **_NO_REPLICATION_CHECK,
+        check_vma=False,
     )(candidate_mask)
+
+
+def _take_in_mass(
+    sink_particles: SinkParticles,
+    kept_mass: jax.Array,
+    taken_mass: jax.Array,
+    separation: jax.Array,
+    taken_velocity: jax.Array,
+    density_threshold: jax.Array,
+    config: SimulationConfig,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """
+    The mass, position and velocity of every slot after it takes in the
+    masses ΔM, of gas or of other seeds (Federrath et al. 2010, Appendix B):
+
+        M' = M + Σ ΔM,
+        x' = x + Σ ΔM r / (M' + ε ρ_res ΔV),
+        v' = v + Σ ΔM (v_taken − v) / M',
+
+    with M the mass the slot keeps. This conserves mass and momentum. The mass
+    ε ρ_res ΔV keeps a seed with almost no mass from jumping to the centre of
+    mass of the first mass it takes in. A slot that takes nothing keeps its
+    position and velocity, also when its mass is 0. The position is wrapped
+    back along periodic axes.
+
+    Args:
+        sink_particles: The sink particles before.
+        kept_mass: M of every slot, shape (num_slots,).
+        taken_mass: ΔM, shape (num_slots, n).
+        separation: The separation r from the slot to each mass it takes in,
+            shape (num_slots, n, 3).
+        taken_velocity: v_taken, broadcast to (num_slots, n, 3).
+        density_threshold: ρ_res at every slot, shape (num_slots,).
+        config: The simulation configuration.
+
+    Returns:
+        ``(mass, position, velocity)`` of every slot.
+    """
+    new_mass = kept_mass + jnp.sum(taken_mass, axis=-1)
+    position_update_mass = (
+        config.sink_particle_config.position_update_mass
+        * density_threshold
+        * config.grid_spacing**3
+    )
+    position_shift = _safe_divide(
+        jnp.sum(taken_mass[..., None] * separation, axis=1),
+        (new_mass + position_update_mass)[:, None],
+    )
+    relative_velocity = taken_velocity - sink_particles.velocity[:, None, :]
+    velocity_shift = _safe_divide(
+        jnp.sum(taken_mass[..., None] * relative_velocity, axis=1),
+        new_mass[:, None],
+    )
+    return (
+        new_mass,
+        _wrap_into_box(sink_particles.position + position_shift, config),
+        sink_particles.velocity + velocity_shift,
+    )
 
 
 class ControlVolumeEnergies(NamedTuple):
@@ -611,9 +670,9 @@ def _control_volume_energies(
         without gas has the centre-of-mass velocity 0.
     """
     gas_mass = jnp.sum(cell_mass, axis=-1)
-    safe_gas_mass = jnp.where(gas_mass > 0.0, gas_mass, 1.0)
-    center_of_mass_velocity = (
-        jnp.einsum("...k,...kd->...d", cell_mass, velocity) / safe_gas_mass[..., None]
+    center_of_mass_velocity = _safe_divide(
+        jnp.einsum("...k,...kd->...d", cell_mass, velocity),
+        gas_mass[..., None],
     )
 
     thermal_energy = 0.5 * jnp.sum(cell_mass * sound_speed_squared, axis=-1)

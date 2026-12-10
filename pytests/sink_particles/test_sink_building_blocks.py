@@ -3,8 +3,7 @@ The building blocks of the smooth sink formation and accretion
 (``_sink_particle_smoothing.py``): each is exact outside its band, reduces to
 its hard branch as its width goes to 0, and has finite derivatives where a
 distance or a volume is 0. The safe division has exact, finite derivatives
-also where the square of its denominator underflows. The widths derived from
-the check width take their hard values at a check width of 0.
+also where the square of its denominator underflows.
 """
 
 # numerics
@@ -18,12 +17,13 @@ import jax
 import jax.numpy as jnp
 
 # astronomix containers
-from astronomix import SinkParticleConfig
 from astronomix.option_classes.simulation_config import BoundarySettings
 
 # astronomix functions
-from astronomix._modules._sink_particles._sink_particle_dynamics import _tsc_offsets
-from astronomix._modules._sink_particles._sink_particle_helpers import _derived_widths
+from astronomix._modules._sink_particles._sink_particle_helpers import (
+    _cube_offsets,
+    _interior_cell_indices,
+)
 from astronomix._modules._sink_particles._sink_particle_smoothing import (
     _cell_weights,
     _fraction_at_rate,
@@ -32,7 +32,6 @@ from astronomix._modules._sink_particles._sink_particle_smoothing import (
     _safe_divide,
     _smooth_step,
     _soft_maximum,
-    _soft_minimum,
 )
 from astronomix.time_stepping.time_integration import _prepare_padded_state
 
@@ -47,12 +46,12 @@ SMALL_WIDTH = 1e-6
 
 #: A numerator and a denominator so small that the square of the
 #: denominator underflows in float64, as for the mass of a seed born at an
-#: activation of 10⁻¹³ that takes a share e^(−β η) of its gas.
+#: activation of 10⁻¹³ that takes a share e^(−η/ω) of its gas.
 TINY_NUMERATOR = 2e-185
 TINY_DENOMINATOR = 1e-185
 
 #: The index of the containing cell, offset (0, 0, 0), among the 27 cells.
-CONTAINING_CELL = int(np.flatnonzero(np.all(_tsc_offsets() == 0, axis=-1))[0])
+CONTAINING_CELL = int(np.flatnonzero(np.all(_cube_offsets(1) == 0, axis=-1))[0])
 
 
 def _padded_grid(settings=SETTINGS):
@@ -132,7 +131,7 @@ def test_smooth_step_reduces_to_hard_step():
 # -------------------------------------------------------------
 
 # -------------------------------------------------------------
-# ================ ↓ Soft minimum and maximum ↓ ===============
+# ====================== ↓ Soft maximum ↓ =====================
 # -------------------------------------------------------------
 
 
@@ -147,96 +146,68 @@ def _random_volumes():
     return values, weights
 
 
-def test_soft_minimum_hard_branch_is_minimum_over_weighted_cells():
-    """At width 0 the soft minimum is the minimum over the cells with a
+def test_soft_maximum_hard_branch_is_maximum_over_weighted_cells():
+    """At width 0 the soft maximum is the maximum over the cells with a
     positive weight; cells left out with weight 0 are not read, even when
     their value is infinite."""
     values, weights = _random_volumes()
-    expected = jnp.min(jnp.where(weights > 0.0, values, jnp.inf), axis=-1)
-    hard = _soft_minimum(values, weights, 0.0, jnp.ones(5))
+    expected = jnp.max(jnp.where(weights > 0.0, values, -jnp.inf), axis=-1)
+    hard = _soft_maximum(values, weights, 0.0, jnp.ones(5))
     np.testing.assert_array_equal(
-        hard, expected, err_msg="the hard soft minimum is not the minimum over weighted cells"
+        hard, expected, err_msg="the hard soft maximum is not the maximum over weighted cells"
     )
 
 
-def test_soft_minimum_never_lies_below_minimum():
-    """The soft minimum is a weighted average of the values, so it never lies
-    below their minimum, at any temperature; it is finite although the cells
+def test_soft_maximum_never_lies_above_maximum():
+    """The soft maximum is a weighted average of the values, so it never lies
+    above their maximum, at any temperature; it is finite although the cells
     left out hold infinite values."""
     values, weights = _random_volumes()
-    minimum = _soft_minimum(values, weights, 0.0, jnp.ones(5))
+    maximum = _soft_maximum(values, weights, 0.0, jnp.ones(5))
     for width in (10.0, 1.0, 0.1):
-        soft = _soft_minimum(values, weights, width, jnp.ones(5))
-        assert jnp.all(jnp.isfinite(soft)), f"the soft minimum at width {width} is not finite"
-        assert jnp.all(soft >= minimum), (
-            f"the soft minimum at width {width} lies below the minimum by "
-            f"{float(jnp.max(minimum - soft)):.3e}"
+        soft = _soft_maximum(values, weights, width, jnp.ones(5))
+        assert jnp.all(jnp.isfinite(soft)), f"the soft maximum at width {width} is not finite"
+        assert jnp.all(soft <= maximum), (
+            f"the soft maximum at width {width} lies above the maximum by "
+            f"{float(jnp.max(soft - maximum)):.3e}"
         )
 
 
-def test_soft_minimum_reduces_to_minimum():
-    """At a small width the soft minimum equals the minimum."""
+def test_soft_maximum_reduces_to_maximum():
+    """At a small width the soft maximum equals the maximum."""
     values, weights = _random_volumes()
     np.testing.assert_allclose(
-        _soft_minimum(values, weights, SMALL_WIDTH, jnp.ones(5)),
-        _soft_minimum(values, weights, 0.0, jnp.ones(5)),
+        _soft_maximum(values, weights, SMALL_WIDTH, jnp.ones(5)),
+        _soft_maximum(values, weights, 0.0, jnp.ones(5)),
         rtol=0.0,
         atol=1e-12,
-        err_msg="a narrow soft minimum differs from the minimum",
+        err_msg="a narrow soft maximum differs from the maximum",
     )
-
-
-def test_soft_maximum_is_mirrored_soft_minimum():
-    """The soft maximum is −min_T[−f]: at width 0 the maximum over the
-    weighted cells, and never above that maximum."""
-    rng = np.random.default_rng(1)
-    values = jnp.asarray(rng.normal(size=(5, 20)))
-    weights = jnp.asarray(rng.uniform(0.1, 1.0, size=(5, 20))).at[:, ::4].set(0.0)
-    maximum = jnp.max(jnp.where(weights > 0.0, values, -jnp.inf), axis=-1)
-    np.testing.assert_array_equal(
-        _soft_maximum(values, weights, 0.0, jnp.ones(5)),
-        maximum,
-        err_msg="the hard soft maximum is not the maximum over weighted cells",
-    )
-    soft = _soft_maximum(values, weights, 1.0, jnp.ones(5))
-    np.testing.assert_allclose(
-        soft,
-        -_soft_minimum(-values, weights, 1.0, jnp.ones(5)),
-        rtol=1e-14,
-        err_msg="the soft maximum is not −min_T[−f]",
-    )
-    assert jnp.all(soft <= maximum), "the soft maximum lies above the maximum"
 
 
 @pytest.mark.parametrize("width", [0.0, 0.1], ids=["hard", "smooth"])
-def test_soft_minimum_of_empty_volume_is_zero_with_finite_gradient(width):
-    """A volume whose weights are all 0 gives 0, and a volume with a
-    temperature scale of 0 gives the minimum over its weighted cells, the
-    limit T → 0, both with finite derivatives.
+def test_soft_maximum_of_empty_volume_is_zero_with_finite_gradient(width):
+    """A volume whose weights are all 0 gives 0, with finite derivatives.
 
     Args:
-        width: The width ω of the soft minimum.
+        width: The width ω of the soft maximum.
     """
     values = jnp.array([[1.0, 2.0], [3.0, 4.0]])
     weights = jnp.array([[0.0, 0.0], [1.0, 1.0]])
-    scale = jnp.array([1.0, 0.0])
 
     def total(values, weights):
-        return jnp.sum(_soft_minimum(values, weights, width, scale))
+        return jnp.sum(_soft_maximum(values, weights, width, jnp.ones(2)))
 
-    result = _soft_minimum(values, weights, width, scale)
-    assert result[0] == 0.0, f"the soft minimum of an empty volume is {result[0]}, not 0"
-    assert result[1] == 3.0, (
-        f"the soft minimum at a temperature scale of 0 is {result[1]}, not the minimum 3"
-    )
+    result = _soft_maximum(values, weights, width, jnp.ones(2))
+    assert result[0] == 0.0, f"the soft maximum of an empty volume is {result[0]}, not 0"
     gradients = jax.grad(total, argnums=(0, 1))(values, weights)
     assert all(jnp.all(jnp.isfinite(gradient)) for gradient in gradients), (
-        f"the derivatives of the soft minimum are not finite: {gradients}"
+        f"the derivatives of the soft maximum are not finite: {gradients}"
     )
 
 
 # -------------------------------------------------------------
-# ================ ↑ Soft minimum and maximum ↑ ===============
+# ====================== ↑ Soft maximum ↑ =====================
 # -------------------------------------------------------------
 
 # -------------------------------------------------------------
@@ -416,6 +387,36 @@ def _positions_in_cells(*cell_coordinates):
     return jnp.array(cell_coordinates) * CELL_SIZE
 
 
+def _weights_of_27_cells(positions, grid_shape, config, spatial_width):
+    """The containing cell of each position and its 26 neighbours, with their
+    cell weights.
+
+    Args:
+        positions: The positions, shape (n, 3).
+        grid_shape: The shape of a padded field.
+        config: The simulation configuration.
+        spatial_width: The width ℓ in cells.
+
+    Returns:
+        ``(cell_indices, weights)``: a tuple of three index arrays into the
+        padded field, and the weights, each of shape (n, 27).
+    """
+    offsets = _cube_offsets(1)
+    containing_cell = jnp.floor(positions / config.grid_spacing).astype(jnp.int32)
+    cell_indices, _, is_real_cell = _interior_cell_indices(
+        containing_cell[:, None, :] + offsets,
+        grid_shape,
+        config,
+    )
+    return cell_indices, _cell_weights(
+        positions,
+        offsets,
+        is_real_cell,
+        config.grid_spacing,
+        spatial_width,
+    )
+
+
 @pytest.mark.parametrize("spatial_width", [0.0, 0.4, 1.0], ids=["hard", "narrow", "widest"])
 def test_cell_weights_sum_to_one(spatial_width):
     """The cell weights around a sink sum to 1 for ℓ ≤ 1, anywhere in a
@@ -434,7 +435,7 @@ def test_cell_weights_sum_to_one(spatial_width):
         (16.95, 7.02, 3.5),
         (0.01, 31.99, 0.5),
     )
-    _, weights = _cell_weights(positions, grid_shape, config, spatial_width)
+    _, weights = _weights_of_27_cells(positions, grid_shape, config, spatial_width)
     np.testing.assert_allclose(
         jnp.sum(weights, axis=-1),
         1.0,
@@ -448,7 +449,7 @@ def test_cell_weights_hard_branch_picks_containing_cell():
     elsewhere; a sink on a face belongs to the upper cell."""
     config, grid_shape = _padded_grid()
     positions = _positions_in_cells((16.3, 9.7, 4.5), (16.0, 9.5, 4.5))
-    cell_indices, weights = _cell_weights(positions, grid_shape, config, 0.0)
+    cell_indices, weights = _weights_of_27_cells(positions, grid_shape, config, 0.0)
 
     expected = np.zeros(weights.shape)
     expected[:, CONTAINING_CELL] = 1.0
@@ -465,7 +466,7 @@ def test_cell_weights_are_one_on_containing_cell_away_from_faces():
     config, grid_shape = _padded_grid()
     spatial_width = 0.4
     away_from_faces = _positions_in_cells((16.7, 16.5, 16.3))
-    _, weights = _cell_weights(away_from_faces, grid_shape, config, spatial_width)
+    _, weights = _weights_of_27_cells(away_from_faces, grid_shape, config, spatial_width)
     expected = np.zeros(weights.shape)
     expected[:, CONTAINING_CELL] = 1.0
     np.testing.assert_array_equal(
@@ -473,7 +474,7 @@ def test_cell_weights_are_one_on_containing_cell_away_from_faces():
     )
 
     near_face = _positions_in_cells((16.95, 16.5, 16.5))
-    _, weights = _cell_weights(near_face, grid_shape, config, spatial_width)
+    _, weights = _weights_of_27_cells(near_face, grid_shape, config, spatial_width)
     num_cells_with_weight = int(jnp.sum(weights > 0.0))
     assert num_cells_with_weight == 2, (
         f"near a face {num_cells_with_weight} cells have weight, not the 2 on either side of it"
@@ -485,8 +486,8 @@ def test_cell_weights_vanish_past_non_periodic_edge():
     a sink within ½ ℓ cells of the edge sum to less than 1."""
     config, grid_shape = _padded_grid(SETTINGS._replace(boundary_settings=BoundarySettings()))
     position = _positions_in_cells((0.05, 16.5, 16.5))
-    _, weights = _cell_weights(position, grid_shape, config, 0.4)
-    past_edge = _tsc_offsets()[:, 0] == -1
+    _, weights = _weights_of_27_cells(position, grid_shape, config, 0.4)
+    past_edge = _cube_offsets(1)[:, 0] == -1
     np.testing.assert_array_equal(
         weights[0, past_edge], 0.0, err_msg="the cells past the open edge have weight"
     )
@@ -556,32 +557,4 @@ def test_point_mass_potential_has_finite_gradient_at_zero_distance(softening):
 
 # -------------------------------------------------------------
 # ================== ↑ Point-mass potential ↑ =================
-# -------------------------------------------------------------
-
-
-# -------------------------------------------------------------
-# ===================== ↓ Derived widths ↓ ====================
-# -------------------------------------------------------------
-
-
-@pytest.mark.parametrize("check_width", [0.0, 0.07, 0.1, 0.5])
-def test_derived_widths_follow_the_check_width(check_width):
-    """β = 1 / ω and δ = ω, with the hard values β = ∞ and δ = 0 at ω = 0.
-
-    Args:
-        check_width: The check width ω.
-    """
-    widths = _derived_widths(SinkParticleConfig(check_width=check_width))
-    expected_sharpness = float("inf") if check_width == 0.0 else 1.0 / check_width
-    assert widths.sharing_sharpness == expected_sharpness, (
-        f"at ω = {check_width} the sharing sharpness is {widths.sharing_sharpness}, "
-        f"not {expected_sharpness}"
-    )
-    assert widths.merging_width == check_width, (
-        f"at ω = {check_width} the merging width is {widths.merging_width}, not ω"
-    )
-
-
-# -------------------------------------------------------------
-# ===================== ↑ Derived widths ↑ ====================
 # -------------------------------------------------------------

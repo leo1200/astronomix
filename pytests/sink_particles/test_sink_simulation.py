@@ -356,8 +356,8 @@ def test_sink_particle_config_requirements(unsupported_options, state_shape):
     ids=["one", "above_one", "negative", "nan"],
 )
 def test_check_width_outside_its_range_is_rejected(check_width):
-    """``finalize_config`` must reject a check width ω outside [0, 1), the
-    range of the merging width δ = ω derived from it.
+    """``finalize_config`` must reject a check width ω outside [0, 1): the
+    merging divides by 1 − ω.
 
     Args:
         check_width: The check width ω.

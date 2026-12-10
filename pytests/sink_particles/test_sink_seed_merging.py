@@ -26,14 +26,8 @@ import jax
 import jax.numpy as jnp
 
 # astronomix functions
-from astronomix._modules._sink_particles._sink_particle_formation import (
-    _form_sink_particles,
-    _minimum_image,
-)
-from astronomix._modules._sink_particles._sink_particle_helpers import (
-    _derived_widths,
-    _empty_sink_particles,
-)
+from astronomix._modules._sink_particles._sink_particle_formation import _form_sink_particles
+from astronomix._modules._sink_particles._sink_particle_helpers import _empty_sink_particles
 from astronomix._modules._sink_particles._sink_particle_merging import (
     EMPTIED_ACTIVATION,
     _merge_seeds,
@@ -97,7 +91,6 @@ def _merge(sink_particles, step_over_activation_time=None):
         )
     return _merge_seeds(
         sink_particles,
-        _minimum_image(position[None, :, :] - position[:, None, :], config),
         jnp.full(position.shape[0], density_threshold, dtype=position.dtype),
         step_over_activation_time,
         config,
@@ -199,13 +192,13 @@ def test_merging_is_continuous():
     """The fraction a seed of activation 0.05 gives one of activation 0.9
     falls from 1 to 0 as their distance crosses the band from r_acc to
     r_acc + ℓ Δx, and the fraction a seed gives one of activation 0.9 falls
-    from 1 to 0 as their activation ratio crosses the band from 1 − δ to 1,
+    from 1 to 0 as their activation ratio crosses the band from 1 − ω to 1,
     so that seeds of equal activation do not merge."""
     config, _ = _config()
     sink_particle_config = config.sink_particle_config
     accretion_radius = sink_particle_config.accretion_radius_in_cells
     spatial_width = sink_particle_config.spatial_width_in_cells
-    merging_width = _derived_widths(sink_particle_config).merging_width
+    check_width = sink_particle_config.check_width
 
     distance_band = (accretion_radius, accretion_radius + spatial_width)
     _check_band(
@@ -215,7 +208,7 @@ def test_merging_is_continuous():
         lambda separation: _given_fraction(separation, DONOR[0]),
     )
 
-    ratio_band = (1.0 - merging_width, 1.0)
+    ratio_band = (1.0 - check_width, 1.0)
     _check_band(
         "activation ratio",
         np.linspace(ratio_band[0] - 0.05, ratio_band[1], 31),

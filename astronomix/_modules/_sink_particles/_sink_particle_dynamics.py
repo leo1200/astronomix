@@ -25,11 +25,8 @@ a → 0 the seed stops moving and its velocity tends to that of its gas; at
 a = 1 both are the plain sink leapfrog.
 
 The TSC cells follow the gas boundaries: they wrap around periodic axes and end
-at the edge of the box on non-periodic ones. Where the Poisson solve treats the
-box differently, a sink within reach of the edge (4 cells, 2 with VL2) feels
-a force from itself, and the forces between masses are not exactly equal and
-opposite. This happens with periodic gas and ``poisson_manual_open_boundaries``
-and with mixed boundaries (solved as fully open).
+at the edge of the box on non-periodic ones. The docstring of
+``SinkParticleConfig`` describes what happens to a sink at the edge.
 """
 
 # general
@@ -66,9 +63,12 @@ from astronomix._modules._gravity._poisson_solver import (
     _compute_gravitational_potential,
 )
 from astronomix._modules._sink_particles._sink_particle_helpers import (
+    _cube_offsets,
     _interior_cell_indices,
     _periodic_box,
+    _wrap_into_box,
 )
+from astronomix._modules._sink_particles._sink_particle_smoothing import _safe_divide
 
 
 #: The largest distance, in cells, that a sink may move in one adaptive step.
@@ -78,20 +78,24 @@ from astronomix._modules._sink_particles._sink_particle_helpers import (
 MAXIMUM_SINK_DISPLACEMENT_IN_CELLS = 0.5
 
 
-def _tsc_offsets() -> np.ndarray:
+def _tsc_kernel(distance_in_cells: jax.Array) -> jax.Array:
     """
-    Integer offsets (i, j, k) of the 27 cells around the cell that contains a
-    sink, each in {−1, 0, +1}. They only depend on the stencil, so they are
-    computed with NumPy at trace time.
+    The triangular-shaped-cloud (TSC) weight of a cell along one axis (Gong &
+    Ostriker 2013, Eq. 16): ¾ − t² for t < ½, ½ (3/2 − t)² for ½ ≤ t < 3/2
+    and 0 beyond, with t the distance between the sink and the cell centre.
+
+    Args:
+        distance_in_cells: The distance t in cells; its sign is ignored.
 
     Returns:
-        The offsets, shape (27, 3).
+        The weight, with the shape of ``distance_in_cells``.
     """
-    offset_range = np.arange(-1, 2)
-    return np.stack(
-        np.meshgrid(offset_range, offset_range, offset_range, indexing="ij"),
-        axis=-1,
-    ).reshape(-1, 3)
+    t = jnp.abs(distance_in_cells)
+    return jnp.where(
+        t < 0.5,
+        0.75 - t**2,
+        jnp.where(t < 1.5, 0.5 * (1.5 - t) ** 2, 0.0),
+    )
 
 
 def _tsc_weights(
@@ -100,19 +104,9 @@ def _tsc_weights(
     config: SimulationConfig,
 ) -> tuple[tuple, jax.Array]:
     """
-    The cells and the triangular-shaped-cloud (TSC) weights of the 27 cells
-    around each sink (Gong & Ostriker 2013, Eq. 16).
-
-    Along each axis, with Δx the cell size and d the offset of the sink from
-    the centre of the cell that contains it,
-
-        d = x / Δx − (⌊x / Δx⌋ + ½),
-        W₋₁ = ½ (½ − d)²,   W₀ = ¾ − d²,   W₊₁ = ½ (½ + d)²,
-
-    and the weight of a cell is the product of its three 1D weights. The
-    containing cell comes from ``jnp.floor``, whose derivative is zero, so the
-    derivative of a weight is that of d, 1 / Δx, times the polynomial's slope.
-    Cells past a non-periodic edge of the box get weight zero.
+    The cells and the TSC weights of the 27 cells around each sink: the
+    product of ``_tsc_kernel`` over the three axes, and 0 in cells past a
+    non-periodic edge of the box.
 
     Args:
         position: The sink positions, shape (num_sinks, 3).
@@ -124,26 +118,14 @@ def _tsc_weights(
         the padded field, and the weights, each of shape (num_sinks, 27).
     """
     grid_spacing = config.grid_spacing
-    offsets = _tsc_offsets()
+    offsets = _cube_offsets(1)
 
     scaled_position = position / grid_spacing
     containing_cell = jnp.floor(scaled_position)
     offset_from_cell_center = scaled_position - (containing_cell + 0.5)
 
-    # The 1D weights of the neighbours at −1, 0 and +1 along each axis, shape
-    # (num_sinks, 3 axes, 3 neighbours).
-    weights_along_axes = jnp.stack(
-        [
-            0.5 * (0.5 - offset_from_cell_center) ** 2,
-            0.75 - offset_from_cell_center**2,
-            0.5 * (0.5 + offset_from_cell_center) ** 2,
-        ],
-        axis=-1,
-    )
-    # For every one of the 27 cells, pick the 1D weight of its offset along
-    # each axis and multiply them, shape (num_sinks, 27).
     weights = jnp.prod(
-        weights_along_axes[:, np.arange(3), offsets + 1],
+        _tsc_kernel(offset_from_cell_center[:, None, :] - offsets),
         axis=-1,
     )
 
@@ -368,16 +350,14 @@ def _drift(
     config: SimulationConfig,
 ) -> SinkParticles:
     """
-    Drift the sinks, x ← x + a v Δt, in the active slots, and wrap them back
-    into the box along periodic axes: a forming seed moves in proportion to
-    its activation a, a sink (a = 1) by v Δt. Empty slots stay where they
-    are.
+    Drift the sinks, x ← x + a v Δt, and wrap them back into the box along
+    periodic axes: a forming seed moves in proportion to its activation a, a
+    sink (a = 1) by v Δt, and an empty slot (a = 0) stays where it is.
 
-    Along a non-periodic axis a sink may leave the box. It keeps its slot, and
-    a warning is printed for every active slot that goes from inside to
-    outside the box in this drift. The warning is printed from inside the
-    step, so it is printed again when a step is retried and when the
-    checkpointed loop recomputes a step in reverse mode.
+    A warning is printed for every sink that leaves the box through a
+    non-periodic boundary in this drift. It is printed from inside the step, so
+    it is printed again when a step is retried and when the checkpointed loop
+    recomputes a step in reverse mode.
 
     Args:
         sink_particles: The sink particles.
@@ -389,22 +369,12 @@ def _drift(
     """
     position = sink_particles.position
     is_periodic, box_length = _periodic_box(config)
-    box_length = jnp.asarray(box_length, dtype=position.dtype)
-    is_active = sink_particles.activation > 0.0
 
-    drifted_position = (
+    new_position = _wrap_into_box(
         position
-        + sink_particles.activation[:, None] * sink_particles.velocity * time_step
+        + sink_particles.activation[:, None] * sink_particles.velocity * time_step,
+        config,
     )
-    wrapped_position = jnp.mod(drifted_position, box_length)
-    # A position just below zero can round to exactly L, the same point as 0.
-    wrapped_position = jnp.where(
-        wrapped_position >= box_length,
-        wrapped_position - box_length,
-        wrapped_position,
-    )
-    drifted_position = jnp.where(is_periodic, wrapped_position, drifted_position)
-    new_position = jnp.where(is_active[:, None], drifted_position, position)
 
     def is_inside_box(slot_position):
         """Whether each slot lies inside the box along every non-periodic axis."""
@@ -413,7 +383,7 @@ def _drift(
             axis=-1,
         )
 
-    has_left_box = is_active & is_inside_box(position) & ~is_inside_box(new_position)
+    has_left_box = is_inside_box(position) & ~is_inside_box(new_position)
     jax.lax.cond(
         jnp.any(has_left_box),
         lambda: jax.debug.callback(
@@ -477,36 +447,25 @@ def _couple_to_gas(
         axis=-1,
     )
     total_gas_mass = jnp.sum(gas_mass, axis=-1)
-    total_mass = sink_particles.mass + total_gas_mass
 
-    # u_cm − u = Σ W ρ ΔV (v − u) / (m + Σ W ρ ΔV). The inner wheres keep the
-    # divisions away from zero, so that neither gives a non-finite value, in
-    # derivatives either.
-    has_mass = total_mass > 0.0
-    relative_center_of_mass_velocity = jnp.sum(
-        gas_mass[..., None] * (gas_velocity - velocity[:, None, :]),
-        axis=1,
-    ) / jnp.where(has_mass, total_mass, 1.0)[:, None]
+    # u_cm − u = Σ W ρ ΔV (v − u) / (m + Σ W ρ ΔV).
+    relative_center_of_mass_velocity = _safe_divide(
+        jnp.sum(gas_mass[..., None] * (gas_velocity - velocity[:, None, :]), axis=1),
+        (sink_particles.mass + total_gas_mass)[:, None],
+    )
     velocity_change = jnp.where(
-        ((activation > 0.0) & has_mass)[:, None],
+        activation[:, None] > 0.0,
         (1.0 - activation)[:, None] * relative_center_of_mass_velocity,
         0.0,
     )
-
-    has_gas = total_gas_mass > 0.0
-    gas_velocity_change = jnp.where(
-        has_gas[:, None, None],
-        -(sink_particles.mass[:, None] * velocity_change)[:, None, :]
-        * weights[..., None]
-        / jnp.where(has_gas, total_gas_mass, 1.0)[:, None, None],
-        0.0,
+    gas_velocity_change = _safe_divide(
+        -(sink_particles.mass[:, None] * velocity_change)[:, None, :] * weights[..., None],
+        total_gas_mass[:, None, None],
     )
-    gas_velocity_change = jnp.zeros(
-        density.shape + (3,),
-        dtype=density.dtype,
-    ).at[cell_indices].add(gas_velocity_change)
     for axis, row in enumerate(velocity_rows):
-        primitive_state = primitive_state.at[row].add(gas_velocity_change[..., axis])
+        primitive_state = primitive_state.at[(row,) + cell_indices].add(
+            gas_velocity_change[..., axis]
+        )
 
     return primitive_state, sink_particles._replace(velocity=velocity + velocity_change)
 
@@ -537,14 +496,9 @@ def _sink_time_step(
         jnp.sum(sink_particles.velocity**2, axis=-1),
         0.0,
     )
-    largest_speed_squared = jnp.max(speed_squared)
-    is_moving = largest_speed_squared > 0.0
-
-    # The inner where keeps the square root and the division away from zero,
-    # so that neither gives a non-finite value, in derivatives either.
-    largest_speed = jnp.sqrt(jnp.where(is_moving, largest_speed_squared, 1.0))
-    return jnp.where(
-        is_moving,
-        MAXIMUM_SINK_DISPLACEMENT_IN_CELLS * config.grid_spacing / largest_speed,
-        jnp.inf,
+    # Dividing by a speed of 0 gives +∞.
+    return (
+        MAXIMUM_SINK_DISPLACEMENT_IN_CELLS
+        * config.grid_spacing
+        / jnp.sqrt(jnp.max(speed_squared))
     )

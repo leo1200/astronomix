@@ -59,7 +59,7 @@ STEP_OVER_ACTIVATION_TIME = 0.1
 
 
 def _activation_time(config, params):
-    """τ = κ (3π / (32 G ρ_res))^½ for the setup's ρ_res."""
+    """τ = ``activation_time`` × (3π / (32 G ρ_res))^½ for the setup's ρ_res."""
     free_fall_time = np.sqrt(
         3.0 * np.pi / (32.0 * params.gravitational_constant * float(_density_threshold(config, params)))
     )

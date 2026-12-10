@@ -37,13 +37,12 @@ from astronomix._modules._sink_particles._sink_particle_formation import (
     _form_sink_particles,
     _may_pass_potential_minimum,
     _slot_checks,
-    _slot_neighbourhood,
 )
 from astronomix._modules._sink_particles._sink_particle_helpers import (
-    _control_volume_offsets,
     _density_threshold,
     _empty_sink_particles,
     _interior_mask,
+    _offsets_within,
     _sound_speed_squared,
 )
 from astronomix._modules._sink_particles._sink_particle_smoothing import _smooth_step
@@ -368,7 +367,7 @@ def test_control_volume_at_open_boundary():
         f"the clump formed {_num_sinks(sink_particles)} sinks instead of 1"
     )
     sink_cell_x = int(sink_particles.position[0, 0] / CELL_SIZE)
-    offsets = _control_volume_offsets(config)
+    offsets = _offsets_within(config.sink_particle_config.accretion_radius_in_cells)
     assert sink_cell_x + int(offsets[:, 0].min()) < 0, (
         "the control volume of the sink does not reach past the boundary"
     )
@@ -414,7 +413,7 @@ def test_potential_minimum_selection_lists_every_seed_with_weight(widths):
         dtype=primitive_state.dtype,
     )
     checks = _slot_checks(
-        _slot_neighbourhood(cell_centers, primitive_state.shape[1:], config),
+        jnp.asarray(interior_cells - config.num_ghost_cells),
         jnp.zeros(cell_centers.shape[0], dtype=primitive_state.dtype),
         cell_centers,
         jnp.zeros_like(cell_centers),
@@ -475,7 +474,7 @@ def test_potential_minimum_factor_falls_from_the_deepest_cell():
     interior_cells = np.array([(center + offset, center, center) for offset in range(6)])
     cell_centers = jnp.asarray((interior_cells + 0.5) * CELL_SIZE, dtype=primitive_state.dtype)
     checks = _slot_checks(
-        _slot_neighbourhood(cell_centers, primitive_state.shape[1:], config),
+        jnp.asarray(interior_cells),
         jnp.zeros(len(interior_cells), dtype=primitive_state.dtype),
         cell_centers,
         jnp.zeros_like(cell_centers),
@@ -484,12 +483,10 @@ def test_potential_minimum_factor_falls_from_the_deepest_cell():
     )
     factor = np.asarray(1.0 - _smooth_step(checks.potential_height, check_width))
 
-    # The same factor from the grid potential, with the minimum over the cells
-    # strictly within r_acc, where K > 0.
+    # The same factor from the grid potential.
     potential = np.asarray(cells.potential)
     sound_speed_squared = np.asarray(cells.sound_speed_squared)
-    offsets = _control_volume_offsets(config)
-    offsets = offsets[np.sum(offsets**2, axis=-1) < accretion_radius_in_cells**2]
+    offsets = _offsets_within(accretion_radius_in_cells)
     expected = []
     for cell in interior_cells + config.num_ghost_cells:
         lowest = min(potential[tuple(cell + offset)] for offset in offsets)
@@ -550,7 +547,7 @@ def test_checks_at_cell_centres_count_every_cell_within_the_accretion_radius():
 
     def checks_with(checked_config):
         return _slot_checks(
-            _slot_neighbourhood(cell_centers, primitive_state.shape[1:], checked_config),
+            jnp.asarray(interior_cells),
             jnp.zeros(len(interior_cells), dtype=primitive_state.dtype),
             cell_centers,
             jnp.zeros_like(cell_centers),

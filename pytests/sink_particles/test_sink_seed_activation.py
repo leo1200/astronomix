@@ -13,10 +13,10 @@ agrees with a finite difference.
 
 In the same clump, a seed is not held back by a less active neighbour that
 merges into it; a seed that holds gas taken from its TSC cells has the
-checks and the weight of that gas before it took it; and the activation
-rises towards the weight by at most Δt / τ per call. The other tests take a
-time step longer than τ, so that one call raises the activation to the
-weight.
+checks and the weight of that gas before it took it; the checks do not
+change across a periodic boundary; and the activation rises towards the
+weight by at most Δt / τ per call. The other tests take a time step longer
+than τ, so that one call raises the activation to the weight.
 """
 
 # general
@@ -39,12 +39,8 @@ from astronomix._modules._sink_particles._sink_particle_formation import (
     _form_sink_particles,
     _proximity_factor,
     _slot_checks,
-    _slot_neighbourhood,
 )
-from astronomix._modules._sink_particles._sink_particle_helpers import (
-    _derived_widths,
-    _empty_sink_particles,
-)
+from astronomix._modules._sink_particles._sink_particle_helpers import _empty_sink_particles
 
 # sink particle test helpers
 from _sink_helpers import (
@@ -157,7 +153,7 @@ def _jeans_ratio_at_center(peak_overdensity):
     empty = _empty_sink_particles(config, primitive_state.dtype)
     center = (jnp.asarray(CENTER_CELL, dtype=primitive_state.dtype) + 0.5) * CELL_SIZE
     checks = _slot_checks(
-        _slot_neighbourhood(center[None, :], primitive_state.shape[1:], config),
+        jnp.asarray(CENTER_CELL)[None, :],
         jnp.zeros(1, dtype=primitive_state.dtype),
         center[None, :],
         jnp.zeros((1, 3), dtype=primitive_state.dtype),
@@ -317,12 +313,12 @@ def test_seed_is_not_held_back_by_a_weaker_neighbour():
 
 def test_proximity_factor_is_continuous_in_the_activation_ratio():
     """f_prox of a seed of own weight 0.8, with one neighbour within r_acc,
-    as the neighbour's activation a' crosses the band of a' / f from 1 − δ
+    as the neighbour's activation a' crosses the band of a' / f from 1 − ω
     to 1: 1 below the band, 1 − S(a') above it, with S(a') = 3a'² − 2a'³,
     falling continuously and monotonically in between, where ``jax.grad``
     agrees with a finite difference."""
     _, config, _, _ = _clump()
-    merging_width = _derived_widths(config.sink_particle_config).merging_width
+    check_width = config.sink_particle_config.check_width
     distance_squared = jnp.asarray([[(NEIGHBOUR_OFFSET_IN_CELLS[0] * CELL_SIZE) ** 2]])
     counts = jnp.asarray([[True]])
 
@@ -335,7 +331,7 @@ def test_proximity_factor_is_continuous_in_the_activation_ratio():
             config,
         )[0]
 
-    band = ((1.0 - merging_width) * SCANNED_OWN_WEIGHT, SCANNED_OWN_WEIGHT)
+    band = ((1.0 - check_width) * SCANNED_OWN_WEIGHT, SCANNED_OWN_WEIGHT)
     values = np.linspace(band[0] - 0.05, band[1] + 0.05, 41)
     factors = np.array([float(factor(value)) for value in values])
 
@@ -351,8 +347,8 @@ def test_proximity_factor_is_continuous_in_the_activation_ratio():
     )
     assert np.all(np.diff(factors) <= 0.0), f"f_prox does not fall monotonically: {factors}"
     # d f_prox / d a' is at most max(S') + S(a') max(step') / f, with
-    # max(S') = 1.5, S ≤ 1 and max(step') = 1.5 / δ.
-    largest_step = (1.5 + 1.5 / (merging_width * SCANNED_OWN_WEIGHT)) * (values[1] - values[0])
+    # max(S') = 1.5, S ≤ 1 and max(step') = 1.5 / ω.
+    largest_step = (1.5 + 1.5 / (check_width * SCANNED_OWN_WEIGHT)) * (values[1] - values[0])
     assert np.max(np.abs(np.diff(factors))) <= largest_step * (1.0 + 1e-9), (
         f"f_prox changes by {np.max(np.abs(np.diff(factors)))} between neighbouring values, "
         f"more than the {largest_step} its slope allows"
@@ -432,10 +428,10 @@ def test_seed_that_took_gas_has_the_checks_and_weight_of_that_gas():
     gas, taken, seed, config, params, registered_variables = _gas_taking_seed(peak)
     dtype = gas.dtype
     center = (jnp.asarray(CENTER_CELL, dtype=dtype) + 0.5)[None, :] * CELL_SIZE
-    neighbourhood = _slot_neighbourhood(center, gas.shape[1:], config)
+    home_cell = seed.home_cell[:1]
     empty = _empty_sink_particles(config, dtype)
     before = _slot_checks(
-        neighbourhood,
+        home_cell,
         jnp.zeros(1, dtype=dtype),
         center,
         jnp.zeros((1, 3), dtype=dtype),
@@ -443,7 +439,7 @@ def test_seed_that_took_gas_has_the_checks_and_weight_of_that_gas():
         config,
     )
     after = _slot_checks(
-        neighbourhood,
+        home_cell,
         seed.mass[:1],
         seed.position[:1],
         seed.velocity[:1],
@@ -470,6 +466,61 @@ def test_seed_that_took_gas_has_the_checks_and_weight_of_that_gas():
         rtol=GAS_TAKING_TOLERANCE,
         err_msg="the gas-taking seed's weight differs from that of the gas before it took it",
     )
+
+
+@pytest.mark.parametrize("home", [0, NUM_CELLS - 1], ids=["first_cell", "last_cell"])
+@pytest.mark.parametrize("axis", [0, 1, 2], ids=["x", "y", "z"])
+def test_checks_do_not_change_across_the_periodic_boundary(axis, home):
+    """The checks of a seed with mass are the same when the gas and the seed
+    are moved along a periodic axis, so that its home cell is the first or
+    the last cell of the box. The seed and the gas move differently, so the
+    seed's own mass changes the converging-flow velocities.
+
+    Args:
+        axis: The axis along which the setup is moved.
+        home: The home cell of the moved seed along this axis.
+    """
+    gas, _, seed, config, params, registered_variables = _gas_taking_seed(JEANS_SCAN[-1])
+    assert config.num_ghost_cells == 0, "the periodic box has ghost cells"
+    # A velocity along the axis that differs from cell to cell.
+    phase = 2.0 * jnp.pi * (jnp.arange(NUM_CELLS) - CENTER_CELL[axis]) / NUM_CELLS
+    gas = gas.at[registered_variables.velocity_index[axis]].set(
+        -jnp.sin(phase).reshape([-1 if d == axis else 1 for d in range(3)])
+    )
+
+    def checks_after(num_cells_moved):
+        """The checks of the seed with the setup moved along the axis."""
+        shift = np.zeros(3, dtype=int)
+        shift[axis] = num_cells_moved
+        moved_seed = seed._replace(
+            position=seed.position.at[0].add(shift * CELL_SIZE),
+            home_cell=seed.home_cell.at[0].add(shift),
+        )
+        return _slot_checks(
+            moved_seed.home_cell[:1],
+            moved_seed.mass[:1],
+            moved_seed.position[:1],
+            moved_seed.velocity[:1],
+            _cell_quantities(
+                jnp.roll(gas, num_cells_moved, axis=1 + axis),
+                moved_seed,
+                config,
+                params,
+                registered_variables,
+            ),
+            config,
+        )
+
+    expected = checks_after(0)
+    moved = checks_after(home - CENTER_CELL[axis])
+    for name in expected._fields:
+        np.testing.assert_allclose(
+            np.asarray(getattr(moved, name)),
+            np.asarray(getattr(expected, name)),
+            rtol=1e-10,
+            atol=1e-10,
+            err_msg=f"the seed's {name} changes when its home cell is cell {home} along the axis",
+        )
 
 
 def test_activation_rises_by_at_most_the_activation_rate():

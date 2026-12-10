@@ -91,8 +91,8 @@ GAS_DIRECTION = (0.6, -0.8, 0.0)
 
 #: With c_s² = G = 1 and r_acc = 2.5 cells on the unit box, the density
 #: threshold of Eq. 32 of Federrath et al. (2010) is ρ_res = π / (4 r_acc²)
-#: ≈ 32.2, and the activation time τ = κ t_ff(ρ_res) ≈ 0.0048 at the
-#: default κ, about a twentieth of the clump's free-fall time.
+#: ≈ 32.2, and the activation time τ = ``activation_time`` × t_ff(ρ_res) ≈
+#: 0.0048 at the default, about a twentieth of the clump's free-fall time.
 DEFAULTS = SinkParticleConfig()
 DENSITY_THRESHOLD = np.pi / (4.0 * (DEFAULTS.accretion_radius_in_cells * CELL_SIZE) ** 2)
 ACTIVATION_TIME = DEFAULTS.activation_time * np.sqrt(3.0 * np.pi / (32.0 * DENSITY_THRESHOLD))

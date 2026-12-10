@@ -13,28 +13,17 @@ of a sink-cell pair is
 
     g = A K [1 − (1 − b n)(1 − h)],
 
-with A the effect of the activation a of the sink, K the radial weight, b
-the bound check, n the radial-velocity check and h the cell weight: the
-bracket is a smooth OR of the motion checks and of the sink lying in the
-cell. The effect is A = 1 − exp(−(Δt / τ) S / (1 − S)), with
-S(a) = 3a² − 2a³ the smooth step of the activation and τ the activation
-time (``_fraction_at_rate``): a seed takes the excess of a cell at the rate
-S / (1 − S) per τ, so what it takes over a time does not depend on the
-number of steps, and a full sink, S = 1, takes it at once. S is flat at
-a = 0 and a = 1, so that what a weak seed or a nearly full sink takes barely
-depends on its activation. For an activation time of 0, A = S(a) per step.
-The fraction F = 1 − Π (1 − g) of the excess is
-taken from the cell, and shared between the sinks with a softmax of
-sharpness β that favours the sink the gas is most bound to. Mass and linear
-momentum are conserved (Appendix B).
+with A the effect of the activation of the sink, K the radial weight, b the
+bound check, n the radial-velocity check and h the cell weight: the bracket is
+a smooth OR of the motion checks and of the sink lying in the cell. The effect
+A is the smooth step S(a) = 3a² − 2a³ of the activation, taken at a rate in
+time (``_fraction_at_rate``), or per step for an activation time of 0. How the
+gas of a cell is shared between the sinks is described in ``_accrete_gas``.
 
-After accretion, the velocity of every forming seed is tied to that of the
-gas of its cells (``_couple_to_gas``), which also conserves momentum.
-
-With every width at its hard limit (ω = ℓ = ε = 0, so that β = ∞), a cell passes or
-fails each check as in the hard scheme, a sink of activation 1 takes the
-whole excess of a cell that passes, and a cell within reach of several sinks
-goes to the one it is most bound to, ties going to the lowest slot.
+In the hard limit (ω = ℓ = ε = τ = 0) a cell passes or fails each check as in
+the hard scheme, a sink of activation 1 takes the whole excess of a cell that
+passes, and a cell within reach of several sinks goes to the one it is most
+bound to, ties going to the lowest slot.
 
 Only gas in interior cells is accreted. The cells around a sink wrap around
 periodic axes and end at the edge of the box on non-periodic axes. Reflective
@@ -45,7 +34,6 @@ around it, so the cost scales with the number of sinks, not with the grid.
 """
 
 # general
-import math
 from functools import partial
 
 # jax
@@ -66,18 +54,19 @@ from astronomix.option_classes.simulation_params import SimulationParams
 from astronomix.variable_registry.registered_variables import RegisteredVariables
 
 # astronomix functions
+from astronomix._fluid_equations._eigen_mhd_baro import zero_safe_sqrt
 from astronomix._modules._sink_particles._sink_particle_dynamics import _couple_to_gas
 from astronomix._modules._sink_particles._sink_particle_formation import (
     CellQuantities,
     SlotNeighbourhood,
     _gas_quantities,
+    _read_at_positions,
     _slot_neighbourhood,
     _step_over_activation_time,
 )
 from astronomix._modules._sink_particles._sink_particle_helpers import (
-    _derived_widths,
-    _periodic_box,
     _polytropic_resolved_density,
+    _take_in_mass,
 )
 from astronomix._modules._sink_particles._sink_particle_smoothing import (
     _fraction_at_rate,
@@ -140,13 +129,13 @@ def _pair_weights(
 
         η = [−G (2π/3) ρ_res (r_acc² − r²) + ψ(r) + ½ |v − v_n|²] / c_s².
 
-    The radial velocity is v_r = r · (v − v_n) / √(r² + λ²), with λ = ℓ Δx; at
-    λ = 0 and r = 0 the denominator is r_acc, so that v_r = 0 there.
+    The radial velocity is v_r = r · (v − v_n) / √(r² + λ²), with λ = ℓ Δx, and
+    0 at λ = 0 and r = 0.
 
     Args:
         sink_particles: The sink particles.
         neighbourhood: The cells around every slot.
-        cells: The cell quantities.
+        cells: The gas in these cells, shape (num_slots, num_offsets).
         activation_effect: The effect A of the activation of every slot,
             shape (num_slots,).
         config: The simulation configuration.
@@ -161,15 +150,14 @@ def _pair_weights(
     accretion_radius = sink_particle_config.accretion_radius_in_cells * config.grid_spacing
     gravitational_constant = params.gravitational_constant
 
-    cell_indices = neighbourhood.cell_indices
     distance_squared = neighbourhood.distance_squared
-    sound_speed_squared = cells.sound_speed_squared[cell_indices]
-    relative_velocity = cells.velocity[cell_indices] - sink_particles.velocity[:, None, :]
+    sound_speed_squared = cells.sound_speed_squared
+    relative_velocity = cells.velocity - sink_particles.velocity[:, None, :]
 
     energy = (
         -gravitational_constant
         * (2.0 * jnp.pi / 3.0)
-        * cells.density_threshold[cell_indices]
+        * cells.density_threshold
         * (accretion_radius**2 - distance_squared)
         + _point_mass_potential(
             distance_squared,
@@ -181,17 +169,9 @@ def _pair_weights(
         + 0.5 * jnp.sum(relative_velocity**2, axis=-1)
     ) / sound_speed_squared
 
-    if softening_length == 0.0:
-        is_positive = distance_squared > 0.0
-        radial_distance = jnp.where(
-            is_positive,
-            jnp.sqrt(jnp.where(is_positive, distance_squared, 1.0)),
-            accretion_radius,
-        )
-    else:
-        radial_distance = jnp.sqrt(distance_squared + softening_length**2)
-    radial_velocity = (
-        jnp.sum(neighbourhood.separation * relative_velocity, axis=-1) / radial_distance
+    radial_velocity = _safe_divide(
+        jnp.sum(neighbourhood.separation * relative_velocity, axis=-1),
+        zero_safe_sqrt(distance_squared + softening_length**2),
     )
 
     bound = _smooth_step(-energy, check_width)
@@ -257,12 +237,12 @@ def _shares(
 ) -> jax.Array:
     """
     The share of every slot in the gas taken from a cell: the softmax
-    g e^(−β η) / Σ g e^(−β η) over the slots that reach the cell.
+    g e^(−η/ω) / Σ g e^(−η/ω) over the slots that reach the cell.
 
     The softmax runs over the pairs with g > 0 only, with the largest of their
     exponents in each cell subtracted (its derivative stopped), so that a
     deeply bound slot with g = 0 cannot make the terms of the others
-    underflow. At β = ∞ the slot with g > 0 and the lowest η takes the whole
+    underflow. At ω = 0 the slot with g > 0 and the lowest η takes the whole
     share, ties going to the lowest slot.
 
     Args:
@@ -276,10 +256,10 @@ def _shares(
         The shares, shape (num_slots, num_offsets); 0 in cells that no slot
         reaches with g > 0.
     """
-    sharing_sharpness = _derived_widths(config.sink_particle_config).sharing_sharpness
+    check_width = config.sink_particle_config.check_width
     can_take = weight > 0.0
 
-    if math.isinf(sharing_sharpness):
+    if check_width == 0.0:
         candidate_energy = jnp.where(can_take, energy, jnp.inf)
         lowest_energy = jnp.full(grid_shape, jnp.inf, dtype=energy.dtype).at[
             cell_indices
@@ -292,7 +272,7 @@ def _shares(
         )
         return (is_lowest & (slot == lowest_slot[cell_indices])).astype(weight.dtype)
 
-    exponent = jnp.where(can_take, -sharing_sharpness * energy, -jnp.inf)
+    exponent = jnp.where(can_take, -energy / check_width, -jnp.inf)
     largest_exponent = jax.lax.stop_gradient(
         jnp.full(grid_shape, -jnp.inf, dtype=energy.dtype).at[cell_indices].max(exponent)
     )
@@ -321,21 +301,17 @@ def _accrete_gas(
     Move gas above the density threshold within reach of each active slot
     onto it, and update the gas and the slots.
 
-    Slot i takes ΔM = F e g e^(−β η) / Σ_j g_j e^(−β η_j) from a cell. The
-    cell's density drops by Σ_i ΔM / ΔV; for an ideal gas its pressure and
-    dual-energy g drop with it, which keeps c_s² unchanged, and its velocity
-    is unchanged. The slot's mass, position and velocity become (Appendix B)
+    Slot i takes ΔM = F e g e^(−η/ω) / Σ_j g_j e^(−η_j/ω) from a cell: the
+    fraction F = 1 − Π_j (1 − g_j) of its excess e is taken, and shared in
+    favour of the slot the gas is most bound to, with η the specific energy of
+    the gas relative to the slot (``_pair_weights``). The cell's density drops
+    by Σ_i ΔM / ΔV; for an ideal gas its pressure and dual-energy g drop with
+    it, which keeps c_s² unchanged, and its velocity is unchanged.
 
-        M' = M + Σ ΔM,
-        x' = x + Σ ΔM r / (M' + ε ρ_res ΔV),
-        v' = v + Σ ΔM (v_gas − v) / M',
-
-    which conserves mass and momentum, with ρ_res read at the slot with the
-    cell weights. The mass ε ρ_res ΔV keeps a sink with almost no mass from
-    jumping to the centre of mass of the first gas it accretes. A slot that
-    takes nothing keeps its position and velocity, also when its mass is 0.
-    The position is wrapped back along periodic axes. Then the velocity of
-    every forming seed is tied to that of its gas (``_couple_to_gas``).
+    The slot takes in the mass and the momentum of this gas
+    (``_take_in_mass``), with ρ_res read at the slot with the cell weights.
+    Then the velocity of every forming seed is tied to that of its gas
+    (``_couple_to_gas``).
 
     Args:
         primitive_state: The (padded) primitive state.
@@ -351,15 +327,18 @@ def _accrete_gas(
     """
     cell_volume = config.grid_spacing**3
 
-    cells = _gas_quantities(primitive_state, config, params, registered_variables)
-    density = cells.density
+    density = primitive_state[registered_variables.density_index]
     grid_shape = density.shape
     neighbourhood = _slot_neighbourhood(sink_particles.position, grid_shape, config)
     cell_indices = neighbourhood.cell_indices
-    slot_density_threshold = jnp.sum(
-        neighbourhood.cell_weight * cells.density_threshold[cell_indices],
-        axis=-1,
+    # The gas in the cells around every slot, shape (num_slots, num_offsets).
+    cells = _gas_quantities(
+        primitive_state[(slice(None),) + cell_indices],
+        config,
+        params,
+        registered_variables,
     )
+    slot_density_threshold = _read_at_positions(cells.density_threshold, neighbourhood)
 
     # -------------------------------------------------------------
     # ================== ↓ Accreted masses ↓ ======================
@@ -379,15 +358,11 @@ def _accrete_gas(
         config,
         params,
     )
-    weight = jnp.where(sink_particles.activation[:, None] > 0.0, weight, 0.0)
 
     excess = (
         jnp.maximum(
             0.0,
-            cells.density[cell_indices]
-            - _accreted_cell_density(cells.density_threshold, config, params)[
-                cell_indices
-            ],
+            cells.density - _accreted_cell_density(cells.density_threshold, config, params),
         )
         * cell_volume
     )
@@ -405,10 +380,7 @@ def _accrete_gas(
     # ==================== ↓ Gas update ↓ =========================
     # -------------------------------------------------------------
 
-    new_density = density - (
-        jnp.zeros(grid_shape, dtype=density.dtype).at[cell_indices].add(accreted_mass)
-        / cell_volume
-    )
+    new_density = density.at[cell_indices].add(-accreted_mass / cell_volume)
     primitive_state = primitive_state.at[registered_variables.density_index].set(
         new_density
     )
@@ -436,37 +408,19 @@ def _accrete_gas(
     # ==================== ↓ Sink update ↓ ========================
     # -------------------------------------------------------------
 
-    position_update_mass = (
-        config.sink_particle_config.position_update_mass
-        * slot_density_threshold
-        * cell_volume
+    new_mass, new_position, new_velocity = _take_in_mass(
+        sink_particles,
+        sink_particles.mass,
+        accreted_mass,
+        neighbourhood.separation,
+        cells.velocity,
+        slot_density_threshold,
+        config,
     )
-    new_mass = sink_particles.mass + jnp.sum(accreted_mass, axis=-1)
-    position_shift = _safe_divide(
-        jnp.sum(accreted_mass[..., None] * neighbourhood.separation, axis=1),
-        (new_mass + position_update_mass)[:, None],
-    )
-    velocity_shift = _safe_divide(
-        jnp.sum(
-            accreted_mass[..., None]
-            * (cells.velocity[cell_indices] - sink_particles.velocity[:, None, :]),
-            axis=1,
-        ),
-        new_mass[:, None],
-    )
-
-    is_periodic, box_length = _periodic_box(config)
-    new_position = sink_particles.position + position_shift
-    new_position = jnp.where(
-        is_periodic,
-        jnp.mod(new_position, box_length),
-        new_position,
-    )
-
     sink_particles = sink_particles._replace(
         mass=new_mass,
         position=new_position,
-        velocity=sink_particles.velocity + velocity_shift,
+        velocity=new_velocity,
     )
 
     # -------------------------------------------------------------

@@ -1,56 +1,42 @@
 """
-Merging of seeds into more active seeds within their reach, so that the
-seeds of one collapse become one sink.
+Merging of seeds into more active seeds within their reach.
 
 Seeds of one collapse that activate at different times hold each other back
-through f_prox, so a collapse can leave several partly active seeds where
-the checks of Federrath et al. (2010) form one sink. Once per time step, at
-the end of the formation, seed j gives seed i the fraction
+through f_prox, so a collapse can leave several partly active seeds where the
+checks of Federrath et al. (2010) form one sink. Merging them makes them one
+sink. Once per time step, at the end of the formation, seed j gives seed i the
+fraction
 
-    μ_ij = K(|y_i − y_j| − ℓ Δx) step_δ(1 − b_ij a_j / a_i)
+    μ_ij = K(|y_i − y_j| − ℓ Δx) step_ω(1 − b_ij a_j / a_i)
 
-of its mass and momentum, with K the radial weight of f_prox and δ = ω the
-merging width: only a less active seed gives, so two seeds of activation 1
-in different home cells never merge, and seeds merge within the reach of
-f_prox. Seeds of one home cell merge by their order alone, with K = 1
-wherever they are, since their checks are all read at the cell centre: a
-newborn of a cell whose earlier seed has drifted out of reach still gives
-itself to that seed. b_ij is 1 between seeds of different home cells. Within a home cell
-the earlier seed counts as 1 / (1 − δ) times as active, b_ij = 1 − δ where
-i is the earlier seed and 1 / (1 − δ) where it is the later one: a later
-seed gives everything to the earlier one at equal activations, and the
-earlier one gives to the later one only below (1 − δ) times its activation,
-so that seeds of one cell, which read the same checks, do not stay tied.
+of its mass and momentum, with K the radial weight of f_prox. Only a less
+active seed gives, so two sinks of activation 1 in different home cells never
+merge.
+
+Between seeds of different home cells b_ij = 1. Seeds of one home cell read
+the same checks and could stay tied, so the earlier seed counts as 1 / (1 − ω)
+times as active: b_ij = 1 − ω where i is the earlier seed, and 1 / (1 − ω)
+where it is the later one. They merge with K = 1 wherever they are, so a
+newborn still gives itself to an earlier seed that has drifted out of reach.
+
 Seed j gives F_j = 1 − Π_i (1 − μ_ij) in all, shared among its receivers in
-proportion to μ_ij, and keeps (1 − F_j) of its mass, momentum, activation
-and claim on its home cell; a seed that gives everything leaves its slot
-empty. What a seed takes in is scaled by 1 − step_½(F_i − ½), all of it
-while it gives at most half of itself and nothing once it gives everything,
-so that no mass is left in an empty slot, while a seed that gives a small
-part of itself at a rate still takes in a newborn of its cell whole. The
-receivers keep their activations, so the
-activation of a group of merged seeds is that of its most active seed, or
-within a home cell at most a factor 1 − δ below it.
+proportion to μ_ij, and keeps (1 − F_j) of its mass, momentum, activation and
+claim on its home cell; a seed that gives everything leaves its slot empty.
+What a seed takes in is scaled by 1 − step_½(F_i − ½): all of it while it
+gives at most half of itself, and nothing once it gives everything, so that no
+mass is left in an empty slot. The receivers keep their activations and take
+in mass and momentum as in the accretion (``_take_in_mass``).
 
-Each receiver moves to the centre of mass of what it keeps and what it
-takes in, with the mass ε ρ_res ΔV added to its own as in the accretion, and
-its velocity is that of the total momentum; mass and momentum are conserved.
+With an activation time τ > 0, seed j gives at the rate μ_ij per τ instead,
+1 − exp(−(Δt / τ_j) μ_ij) in a step, so that what it gives over a time does
+not depend on the number of steps. A newborn next to a more active seed can
+then still overtake it if its weight is higher. A fraction at a rate never
+reaches 1, so a donor whose activation would fall below ``EMPTIED_ACTIVATION``
+gives everything. Seeds of one home cell keep the per-step fractions, so that
+newborns do not pile up in a cell whose earlier seed gives itself away at a
+rate.
 
-μ is the fraction a seed gives per step under a per-step rule. With an
-activation time τ > 0, seed j gives at the rate μ_ij per τ instead,
-1 − exp(−(Δt / τ_j) μ_ij) in a step, with τ_j read at the donor, so that
-what a donor gives over a time does not depend on the number of steps, and
-no seed gives everything within one step: a newborn next to a more active
-seed loses at most a fraction Δt / τ of its activation per step while its
-activation rises by Δt / τ, so it can still overtake that seed if its weight
-is higher. A donor whose activation would fall below ``EMPTIED_ACTIVATION``
-gives everything, so that its slot is freed. Seeds of one home cell keep the
-per-step fractions: a seed born at a cell whose earlier seed has given part
-of itself away gives everything to it in its birth call, as it reads the
-same checks and holds no mass yet, so a cell holds no pile of such seeds
-while its earlier seed gives itself away at a rate.
-
-At the hard limit every activation is 0 or 1 and δ = 0, so no seed merges.
+In the hard limit every activation is 0 or 1 and ω = 0, so no seed merges.
 """
 
 # jax
@@ -63,11 +49,11 @@ from astronomix.option_classes.simulation_config import SimulationConfig
 
 # astronomix functions
 from astronomix._modules._sink_particles._sink_particle_helpers import (
-    _derived_widths,
-    _periodic_box,
+    _minimum_image,
+    _reach_weight,
+    _take_in_mass,
 )
 from astronomix._modules._sink_particles._sink_particle_smoothing import (
-    _radial_weight,
     _safe_divide,
     _smooth_step,
 )
@@ -88,7 +74,7 @@ def _merge_fractions(
     config: SimulationConfig,
 ) -> jax.Array:
     """
-    The fraction μ_ij = K(|y_i − y_j| − ℓ Δx) step_δ(1 − b_ij a_j / a_i) of
+    The fraction μ_ij = K(|y_i − y_j| − ℓ Δx) step_ω(1 − b_ij a_j / a_i) of
     seed j that merges into seed i in one step under the per-step rule,
     between active seeds, with b_ij the order within a home cell and K = 1
     within a home cell.
@@ -106,34 +92,26 @@ def _merge_fractions(
         μ, shape (num_slots, num_slots), the receiver i along the first axis
         and the giving seed j along the second.
     """
-    sink_particle_config = config.sink_particle_config
-    spatial_width = sink_particle_config.spatial_width_in_cells * config.grid_spacing
-    accretion_radius = sink_particle_config.accretion_radius_in_cells * config.grid_spacing
-
     is_active = activation > 0.0
     is_pair = (
         is_active[:, None]
         & is_active[None, :]
         & ~jnp.eye(activation.shape[0], dtype=bool)
     )
-    reach = _radial_weight(
-        distance_squared,
-        accretion_radius + spatial_width,
-        spatial_width,
-    )
-    merging_width = _derived_widths(sink_particle_config).merging_width
+    reach = _reach_weight(distance_squared, config)
+    check_width = config.sink_particle_config.check_width
     bias = jnp.where(
         is_same_home & (generation[:, None] < generation[None, :]),
-        1.0 - merging_width,
+        1.0 - check_width,
         jnp.where(
             is_same_home & (generation[:, None] > generation[None, :]),
-            1.0 / (1.0 - merging_width),
+            1.0 / (1.0 - check_width),
             1.0,
         ),
     )
     order = _smooth_step(
         1.0 - bias * _safe_divide(activation[None, :], activation[:, None]),
-        merging_width,
+        check_width,
     )
     return jnp.where(is_pair, jnp.where(is_same_home, 1.0, reach) * order, 0.0)
 
@@ -168,7 +146,6 @@ def _given_fraction(merge_fraction: jax.Array) -> jax.Array:
 
 def _merge_seeds(
     sink_particles: SinkParticles,
-    separation: jax.Array,
     density_threshold: jax.Array,
     step_over_activation_time,
     config: SimulationConfig,
@@ -178,9 +155,6 @@ def _merge_seeds(
 
     Args:
         sink_particles: The sink particles.
-        separation: y_j − y_i between every two slots, taken to the nearest
-            periodic copy, shape (num_slots, num_slots, 3), i along the first
-            axis.
         density_threshold: ρ_res at every slot, shape (num_slots,).
         step_over_activation_time: Δt / τ at every slot, shape
             (num_slots,), or ``None`` for the per-step fractions μ.
@@ -192,7 +166,9 @@ def _merge_seeds(
     """
     activation = sink_particles.activation
     mass = sink_particles.mass
-    velocity = sink_particles.velocity
+    position = sink_particles.position
+    # y_j − y_i between every two slots, i along the first axis.
+    separation = _minimum_image(position[None, :, :] - position[:, None, :], config)
 
     home_cell = sink_particles.home_cell
     is_same_home = jnp.all(home_cell[:, None, :] == home_cell[None, :, :], axis=-1)
@@ -209,6 +185,7 @@ def _merge_seeds(
             merge_fraction,
             -jnp.expm1(-step_over_activation_time[None, :] * merge_fraction),
         )
+
     def given(merge_fraction):
         """F of each seed; at a rate, a donor left below
         ``EMPTIED_ACTIVATION`` gives everything."""
@@ -221,7 +198,9 @@ def _merge_seeds(
             given_fraction,
         )
 
-    merge_fraction = merge_fraction * (1.0 - _smooth_step(given(merge_fraction) - 0.5, 0.5))[:, None]
+    # A seed that gives more than half of itself takes in less.
+    receiver_scale = 1.0 - _smooth_step(given(merge_fraction) - 0.5, 0.5)
+    merge_fraction = receiver_scale[:, None] * merge_fraction
     given_fraction = given(merge_fraction)
     given_mass = (
         given_fraction[None, :]
@@ -229,30 +208,14 @@ def _merge_seeds(
         * mass[None, :]
     )
 
-    new_mass = (1.0 - given_fraction) * mass + jnp.sum(given_mass, axis=1)
-    position_update_mass = (
-        config.sink_particle_config.position_update_mass
-        * density_threshold
-        * config.grid_spacing**3
-    )
-    position_shift = _safe_divide(
-        jnp.sum(given_mass[..., None] * separation, axis=1),
-        (new_mass + position_update_mass)[:, None],
-    )
-    velocity_shift = _safe_divide(
-        jnp.sum(
-            given_mass[..., None] * (velocity[None, :, :] - velocity[:, None, :]),
-            axis=1,
-        ),
-        new_mass[:, None],
-    )
-
-    is_periodic, box_length = _periodic_box(config)
-    new_position = sink_particles.position + position_shift
-    new_position = jnp.where(
-        is_periodic,
-        jnp.mod(new_position, box_length),
-        new_position,
+    new_mass, new_position, new_velocity = _take_in_mass(
+        sink_particles,
+        (1.0 - given_fraction) * mass,
+        given_mass,
+        separation,
+        sink_particles.velocity[None, :, :],
+        density_threshold,
+        config,
     )
 
     new_activation = (1.0 - given_fraction) * activation
@@ -269,7 +232,7 @@ def _merge_seeds(
     return SinkParticles(
         mass=kept(new_mass),
         position=kept(new_position),
-        velocity=kept(velocity + velocity_shift),
+        velocity=kept(new_velocity),
         activation=new_activation,
         home_cell=kept(sink_particles.home_cell),
         generation=kept(sink_particles.generation),
