@@ -27,6 +27,7 @@ import jax.numpy as jnp
 from astronomix.option_classes.simulation_config import (
     HLL,
     HLLC,
+    HLLC_EINFELDT,
     HLLD,
     ISOTHERMAL,
     LAX_FRIEDRICHS,
@@ -273,8 +274,8 @@ def _interface_flux_from_states(
 
     left = HydroFaceState(*left_values)
     right = HydroFaceState(*right_values)
-    if riemann_solver == HLLC:
-        return hllc_hydro_flux(left, right, gamma)
+    if riemann_solver in (HLLC, HLLC_EINFELDT):
+        return hllc_hydro_flux(left, right, gamma, einfeldt_speeds=riemann_solver == HLLC_EINFELDT)
     if riemann_solver == HLL:
         return hlle_hydro_flux(left, right, gamma, sound_speed_squared_of)
     if riemann_solver == LAX_FRIEDRICHS:

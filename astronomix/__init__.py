@@ -34,6 +34,7 @@ from astronomix.option_classes.simulation_config import (
     DOUBLE_MINMOD,
     HLL,
     HLLC,
+    HLLC_EINFELDT,
     LAX_FRIEDRICHS,
     HLLD,
     HLL5R,

@@ -95,6 +95,7 @@ from astronomix.variable_registry.registered_variables import RegisteredVariable
 
 # astronomix functions
 from astronomix._stencil_operations._stencil_operations import _shift
+from astronomix._geometry._ghost_cells import write_along_axis
 from astronomix._finite_difference._interface_fluxes._weno_weights import (
     WENO_EPSILON,
     _weno_omega_weights_ad,
@@ -745,39 +746,41 @@ def _fill_scalar_ghost_cells(scalars, config: SimulationConfig):
     for axis, axis_settings in enumerate(per_axis_settings):
         # The spatial axis within the scalar block (axis 0 holds the scalars).
         array_axis = axis + 1
+        num_cells = scalars.shape[array_axis]
 
         def axis_slice(start, stop):
             index = [slice(None)] * scalars.ndim
             index[array_axis] = slice(start, stop)
             return tuple(index)
 
+        # Masked selects, not scatters: on a sharded axis a scatter becomes an
+        # all-gather of the whole block (``_geometry._ghost_cells``).
+        def write(array, start, stop, values):
+            return write_along_axis(array, array_axis, start, stop, values)
+
         left = axis_settings.left_boundary
         right = axis_settings.right_boundary
         if left == PERIODIC_BOUNDARY and right == PERIODIC_BOUNDARY:
-            scalars = scalars.at[axis_slice(0, num_ghost)].set(
-                scalars[axis_slice(-2 * num_ghost, -num_ghost)]
-            )
-            scalars = scalars.at[axis_slice(-num_ghost, None)].set(
-                scalars[axis_slice(num_ghost, 2 * num_ghost)]
-            )
+            scalars = write(scalars, 0, num_ghost, scalars[axis_slice(num_cells - 2 * num_ghost, num_cells - num_ghost)])
+            scalars = write(scalars, num_cells - num_ghost, num_cells, scalars[axis_slice(num_ghost, 2 * num_ghost)])
             continue
 
         if left == OPEN_BOUNDARY:
-            scalars = scalars.at[axis_slice(0, num_ghost)].set(
-                scalars[axis_slice(num_ghost, num_ghost + 1)]
-            )
+            scalars = write(scalars, 0, num_ghost, scalars[axis_slice(num_ghost, num_ghost + 1)])
         elif left == REFLECTIVE_BOUNDARY:
-            scalars = scalars.at[axis_slice(0, num_ghost)].set(
-                jnp.flip(scalars[axis_slice(num_ghost, 2 * num_ghost)], axis=array_axis)
+            scalars = write(
+                scalars, 0, num_ghost, jnp.flip(scalars[axis_slice(num_ghost, 2 * num_ghost)], axis=array_axis)
             )
 
         if right == OPEN_BOUNDARY:
-            scalars = scalars.at[axis_slice(-num_ghost, None)].set(
-                scalars[axis_slice(-num_ghost - 1, -num_ghost)]
+            scalars = write(
+                scalars, num_cells - num_ghost, num_cells,
+                scalars[axis_slice(num_cells - num_ghost - 1, num_cells - num_ghost)],
             )
         elif right == REFLECTIVE_BOUNDARY:
-            scalars = scalars.at[axis_slice(-num_ghost, None)].set(
-                jnp.flip(scalars[axis_slice(-2 * num_ghost, -num_ghost)], axis=array_axis)
+            scalars = write(
+                scalars, num_cells - num_ghost, num_cells,
+                jnp.flip(scalars[axis_slice(num_cells - 2 * num_ghost, num_cells - num_ghost)], axis=array_axis),
             )
 
     return scalars
