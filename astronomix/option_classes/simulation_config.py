@@ -149,6 +149,16 @@ HLLD = 3
 #: field where the normal field jumps. The solver of the split scheme with
 #: ``divergence_control = INDUCTION_SOURCE``; ideal gas and isothermal gas.
 HLL5R = 4
+#: HLLC with the outer wave speeds of Einfeldt (1988) from the Roe average,
+#: ``S_L = min(v_L - c_L, v_roe - c_roe)`` and ``S_R = max(v_R + c_R, v_roe + c_roe)``
+#: (Batten et al. 1997, as Athena 4.2), in place of AthenaPK's pressure-based
+#: (PVRS) estimate of ``HLLC``. The PVRS estimate takes the middle pressure from
+#: the arithmetic means of the two densities and sound speeds; between hot
+#: tenuous and cold dense gas (radiative cooling) it can overestimate that
+#: pressure, a wave speed and the contact pressure by orders of magnitude, and
+#: the wave speed can exceed the signal speed of the time step. Ideal-gas
+#: hydrodynamics, wherever ``HLLC`` is accepted (native and Pallas kernels).
+HLLC_EINFELDT = 7
 
 # Control of the magnetic divergence in the finite-volume solver
 # (``FVSolverConfig.divergence_control``).
@@ -562,9 +572,10 @@ class FVSolverConfig(NamedTuple):
     #: uses ``VAN_LEER`` (see there).
     limiter: int = MINMOD
 
-    #: The Riemann solver used: ``HLL``, ``HLLC`` or ``LAX_FRIEDRICHS``;
-    #: ``HLLD`` is only available with the VL2 time integrator, ``HLL5R``
-    #: only with ``divergence_control = INDUCTION_SOURCE``.
+    #: The Riemann solver used: ``HLL``, ``HLLC``, ``HLLC_EINFELDT`` (HLLC with
+    #: Einfeldt's wave speeds, more robust at strong density contrasts) or
+    #: ``LAX_FRIEDRICHS``; ``HLLD`` is only available with the VL2 time
+    #: integrator, ``HLL5R`` only with ``divergence_control = INDUCTION_SOURCE``.
     riemann_solver: int = HLL
 
     #: VL2 scheme only (MHD): ``GLM`` cleaning or ``CONSTRAINED_TRANSPORT``,
@@ -1680,7 +1691,7 @@ def finalize_config(config: SimulationConfig, state_shape) -> SimulationConfig:
                 solver_config=config.solver_config._replace(riemann_solver=HLLD)
             )
         if not config.mhd and config.solver_config.riemann_solver not in (
-            HLLC, HLL, LAX_FRIEDRICHS
+            HLLC, HLLC_EINFELDT, HLL, LAX_FRIEDRICHS
         ):
             print("Setting the HLLC Riemann solver for VL2 hydrodynamics.")
             config = config._replace(
@@ -2025,6 +2036,8 @@ def riemann_solver_to_string(riemann_solver: int) -> str:
         return "HLLD"
     elif riemann_solver == HLL5R:
         return "HLL5R"
+    elif riemann_solver == HLLC_EINFELDT:
+        return "HLLC (Einfeldt speeds)"
 
 
 def limiter_to_string(limiter: int) -> str:

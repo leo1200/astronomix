@@ -269,6 +269,56 @@ def _hydro_energy(state: HydroFaceState, inverse_gamma_minus_one):
     )
 
 
+def roe_velocity_and_sound_speed(left: HydroFaceState, right: HydroFaceState, gamma):
+    """
+    The Roe-averaged normal velocity and sound speed of two ideal-gas states,
+    the averages of the Einfeldt (1988) wave speeds (as in ``hlle_hydro_flux``).
+
+    Args:
+        left: The primitive state left of the interface.
+        right: The primitive state right of the interface.
+        gamma: The adiabatic index.
+
+    Returns:
+        The Roe-averaged normal velocity and the Roe-averaged sound speed.
+    """
+    gamma_minus_one = gamma - 1.0
+    inverse_gamma_minus_one = 1.0 / gamma_minus_one
+
+    sqrt_density_left = jnp.sqrt(left.density)
+    sqrt_density_right = jnp.sqrt(right.density)
+    inverse_sum_sqrt_density = 1.0 / (sqrt_density_left + sqrt_density_right)
+
+    def roe_average(value_left, value_right):
+        return (sqrt_density_left * value_left + sqrt_density_right * value_right) * inverse_sum_sqrt_density
+
+    roe_velocity_normal = roe_average(left.velocity_normal, right.velocity_normal)
+    roe_velocity_transverse_1 = roe_average(left.velocity_transverse_1, right.velocity_transverse_1)
+    roe_velocity_transverse_2 = roe_average(left.velocity_transverse_2, right.velocity_transverse_2)
+
+    # Roe (1981): average the enthalpy H = (E + p) / rho rather than E or p.
+    energy_left = _hydro_energy(left, inverse_gamma_minus_one)
+    energy_right = _hydro_energy(right, inverse_gamma_minus_one)
+    roe_enthalpy = (
+        (energy_left + left.pressure) / sqrt_density_left
+        + (energy_right + right.pressure) / sqrt_density_right
+    ) * inverse_sum_sqrt_density
+
+    enthalpy_term = roe_enthalpy - 0.5 * (
+        _square(roe_velocity_normal)
+        + _square(roe_velocity_transverse_1)
+        + _square(roe_velocity_transverse_2)
+    )
+    # The double where keeps the Roe sound speed and its derivatives finite
+    # where the enthalpy term is negative (see ``hlle_hydro_flux``).
+    roe_sound_speed = jnp.where(
+        enthalpy_term < 0.0,
+        0.0,
+        jnp.sqrt(gamma_minus_one * jnp.where(enthalpy_term < 0.0, 0.0, enthalpy_term)),
+    )
+    return roe_velocity_normal, roe_sound_speed
+
+
 def _hydro_flux_minus_speed_times_state(
     state: HydroFaceState,
     relative_velocity,
