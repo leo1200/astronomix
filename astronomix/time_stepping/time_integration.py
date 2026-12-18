@@ -10,6 +10,7 @@ available options see the simulation configuration and the simulation parameters
 """
 
 # general
+import gc
 import warnings
 from contextlib import nullcontext
 from timeit import default_timer as timer
@@ -1258,6 +1259,13 @@ def _time_integration_to_disk(
 
     Returns the final (unpadded) primitive state, like the no-snapshot path of
     :func:`_time_integration`; the per-snapshot data lives on disk.
+
+    ``activate_snapshot_callback`` is honoured: the user callable is invoked on
+    the re-padded carry at ``t_start`` (cold start only; a resumed run's
+    predecessor recorded it) and at the end of every segment, i.e. at the
+    snapshot times. ``donate_state`` is honoured per segment: the segment
+    donates its input carry, which the synchronous save of the previous
+    segment no longer needs.
     """
     # local import keeps the (optional) orbax dependency out of the import path
     # for runs that never touch disk checkpointing.
@@ -1291,9 +1299,14 @@ def _time_integration_to_disk(
     n = config.num_snapshots
     times = [t0 + (t1 - t0) * k / n for k in range(n + 1)]
 
+    # With donate_state the segment reuses the buffers of its input carry;
+    # without donation every segment holds that carry next to its workspace
+    # (one extra state per device at peak). The carry was saved synchronously
+    # (and the frame written, see below) before the next segment donates it.
     run_segment_jit = jax.jit(
         _run_segment,
         static_argnames=["config", "registered_variables"],
+        donate_argnames=["primitive_state"] if config.donate_state else (),
         compiler_options=_compiler_options(config, state, params),
     )
 
@@ -1310,6 +1323,44 @@ def _time_integration_to_disk(
     # directory, so resuming into the same path extends one run history
     # (fresh directory -> starts at step 1).
     start_step = latest_step(config.snapshot_storage_path) or 0
+
+    # The snapshot callback: segment ends land exactly on the snapshot times,
+    # so the callable sees the carry re-padded as at the start of a segment
+    # (the ghost cells are a function of the interior and ``params``), as the
+    # ON_DEVICE loop passes its padded carry. The frame is emitted under jit,
+    # never eagerly: an eager ``jax.debug.callback`` in the callable moves its
+    # operands to the host itself, which fails in a multi-process run for an
+    # array that spans other processes' devices (not fully addressable); under
+    # jit XLA moves them, as in the ON_DEVICE loop.
+    emit_frames = config.activate_snapshot_callback and snapshot_callable is not None
+
+    def _frame(time, primitive_state, frame_params):
+        # As at the entry of a segment (_run_segment).
+        primitive_state = _seed_internal_energy(primitive_state, frame_params, registered_variables)
+        padded = _prepare_padded_state(primitive_state, config, frame_params, registered_variables)
+        snapshot_callable(time, padded, registered_variables)
+
+    frame_jit = jax.jit(_frame)
+
+    def _emit_frame(time, primitive_state, frame_params):
+        with mesh_ctx, pallas_mesh_context(
+            pallas_mesh,
+            pallas_spec,
+            config.backend_config.halo_exchange,
+        ):
+            frame_jit(time, primitive_state, frame_params)
+        # Host callbacks run asynchronously: wait until the frame is written
+        # before the next segment donates the state it reads.
+        jax.effects_barrier()
+
+    if emit_frames and restart_state is None and start_step == 0:
+        # numpy, not a single-device jax array, so that a multi-process mesh
+        # takes it as replicated; the dtype of the segment end times.
+        start_time = np.asarray(times[0], dtype=jnp.result_type(params.t_start))
+        frame_params = params
+        if sharding is not None:
+            primitive_state = jax.device_put(primitive_state, sharding)
+        _emit_frame(start_time, primitive_state, frame_params)
 
     cumulative_iterations = 0
     with loop_checkpointer(config.snapshot_storage_path) as checkpointer:
@@ -1355,22 +1406,30 @@ def _time_integration_to_disk(
             # carry coming out of a jit under an active mesh can carry an
             # abstract-mesh sharding, which trips Orbax's shard-transfer path;
             # device_put onto the explicit NamedSharding makes it concrete (and
-            # is a no-op data-movement-wise when already so placed).
-            store_state = primitive_state
-            store_driving_state = driving_state
+            # is a no-op data-movement-wise when already so placed). The carry
+            # itself is rebound, not aliased by a second name, so that no
+            # reference to a buffer the next segment donates stays alive.
             if sharding is not None:
-                store_state = jax.device_put(primitive_state, sharding)
+                primitive_state = jax.device_put(primitive_state, sharding)
                 # The driving state (modes, not grid) stays replicated.
                 if driving_state is not None:
-                    store_driving_state = jax.device_put(driving_state, replicated)
+                    driving_state = jax.device_put(driving_state, replicated)
 
             save_loop_checkpoint(
                 checkpointer,
                 step=start_step + i + 1,
                 time=t_final,
-                primitive_state=store_state,
-                driving_state=store_driving_state,
+                primitive_state=primitive_state,
+                driving_state=driving_state,
                 num_iterations=cumulative_iterations,
             )
+
+            if emit_frames:
+                _emit_frame(t_final, primitive_state, segment_params)
+
+            # Release the staging references of the synchronous save now:
+            # Python's garbage collector otherwise frees them several segments
+            # late, which accumulates device buffers of the size of the state.
+            gc.collect()
 
     return primitive_state
