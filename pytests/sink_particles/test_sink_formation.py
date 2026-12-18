@@ -589,11 +589,19 @@ def test_error_when_sink_slots_full():
 
 
 def test_density_threshold_of_polytropic_gas():
-    """For a polytropic gas the density threshold uses c_s² = Γ K ρ^(Γ−1): in
-    a uniform gas it equals π Γ K ρ^(Γ−1) / (4 G r_acc²), not the threshold of
-    the isothermal c_s²."""
+    """For a polytropic gas, with c_s² = Γ K ρ^(Γ−1), the density threshold
+    is ρ* = (π Γ K / (4 G r_acc²))^(1 / (2 − Γ)) in every cell, also where the
+    gas is not at ρ*, and gas at ρ* is at the threshold π c_s² / (4 G r_acc²)
+    of its own c_s²."""
     density = 10.0
     primitive_state, config, params, registered_variables = _polytropic_setup(density)
+    accretion_radius = (
+        config.sink_particle_config.accretion_radius_in_cells * config.grid_spacing
+    )
+    coefficient = np.pi / (4.0 * params.gravitational_constant * accretion_radius**2)
+    resolved_density = (coefficient * POLYTROPIC_EXPONENT * POLYTROPIC_CONSTANT) ** (
+        1.0 / (2.0 - POLYTROPIC_EXPONENT)
+    )
 
     density_threshold = _density_threshold(
         _sound_speed_squared(primitive_state, config, params, registered_variables),
@@ -601,22 +609,20 @@ def test_density_threshold_of_polytropic_gas():
         params,
     )
 
-    accretion_radius = (
-        config.sink_particle_config.accretion_radius_in_cells * config.grid_spacing
-    )
-    expected_threshold = (
-        jnp.pi
-        * POLYTROPIC_EXPONENT
-        * POLYTROPIC_CONSTANT
-        * density ** (POLYTROPIC_EXPONENT - 1.0)
-        / (4.0 * params.gravitational_constant * accretion_radius**2)
-    )
     assert density_threshold.shape == primitive_state.shape[1:], (
         f"the threshold has the shape {density_threshold.shape}, not that of the grid"
     )
-    assert jnp.allclose(density_threshold, expected_threshold, rtol=1e-6), (
-        f"the density threshold of the polytropic gas is {float(density_threshold.max())}, "
-        f"not π Γ K ρ^(Γ−1) / (4 G r_acc²) = {float(expected_threshold)}"
+    assert jnp.allclose(density_threshold, resolved_density, rtol=1e-6), (
+        f"the density threshold of the polytropic gas at ρ = {density} lies between "
+        f"{float(density_threshold.min())} and {float(density_threshold.max())}, "
+        f"not at ρ* = {resolved_density}"
+    )
+    own_threshold = coefficient * float(
+        _sound_speed_squared(*_polytropic_setup(resolved_density)).max()
+    )
+    assert np.isclose(own_threshold, resolved_density, rtol=1e-6), (
+        f"gas at ρ* = {resolved_density} has the threshold {own_threshold} of its own "
+        "c_s², so ρ* is not the density at which the gas is at its own threshold"
     )
 
 

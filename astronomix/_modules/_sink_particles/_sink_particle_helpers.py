@@ -28,6 +28,7 @@ from astronomix.option_classes.simulation_config import (
     FIELD_TYPE,
     IDEAL_GAS,
     PERIODIC_BOUNDARY,
+    POLYTROPIC,
     STATE_TYPE,
 )
 
@@ -241,7 +242,13 @@ def _density_threshold(
 
     ρ_res is the density at which the Jeans length λ_J = (π c_s² / (G ρ))^½
     equals 2 r_acc, the smallest Jeans length the grid resolves (Federrath et
-    al. 2010, Eq. 32). It uses the local c_s².
+    al. 2010, Eq. 32): ρ_res = π c_s² / (4 G r_acc²), with the local c_s².
+
+    The c_s² of a polytropic gas changes with its density, so the threshold of
+    a cell's own c_s² would move as accretion lowers its density. ρ_res is
+    then ρ* (``_polytropic_resolved_density``), the same in every cell: gas is
+    above ρ* exactly when it is above the threshold of its own c_s², and gas
+    at ρ* is at its own threshold.
 
     Args:
         sound_speed_squared: The squared sound speed in every cell.
@@ -251,6 +258,11 @@ def _density_threshold(
     Returns:
         The density threshold, with the shape of ``sound_speed_squared``.
     """
+    if config.equation_of_state == POLYTROPIC:
+        return jnp.full_like(
+            sound_speed_squared,
+            _polytropic_resolved_density(config, params),
+        )
     accretion_radius = (
         config.sink_particle_config.accretion_radius_in_cells * config.grid_spacing
     )

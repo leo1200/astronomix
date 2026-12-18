@@ -65,8 +65,11 @@ class SinkParticleConfig(NamedTuple):
 
     #: Width ω of the smooth steps that replace the yes/no creation and
     #: accretion checks, in units of each check's own margin (e.g. ρ / ρ_res − 1
-    #: for the density check). A check contributes 0 below its threshold and 1
-    #: beyond threshold + ω. ω is also the width of
+    #: for the density check). A strict check (>: density, Jeans instability,
+    #: bound state) contributes 0 up to its threshold and 1 from ω beyond it.
+    #: The other checks (converging flow, potential minimum, gas moving toward
+    #: the sink) contribute 1 up to their threshold and 0 from ω past it, on
+    #: the failing side. ω is also the width of
     #:
     #: * the sharing of a cell's gas between seeds (``_sink_particle_accretion.py``);
     #: * the merging of seeds by their activations (``_sink_particle_merging.py``).

@@ -4,12 +4,11 @@ Gas accretion onto sink particles following Federrath et al. (2010), ApJ 713,
 
 Once per time step, after sink formation, every active slot takes gas above
 the density threshold from the cells within its accretion radius (Section
-2.3). A cell can give at most its excess e = (ρ − ρ_res) ΔV (Eq. 13). For a
-polytropic gas ρ_res drops with the density, and the excess is
-e = (ρ − ρ*) ΔV instead, with ρ* the density at which the gas is at its own
-threshold. The gas must be bound to the sink and move toward it, except in
-the cell that contains the sink. Each check is a smooth step, and the weight
-of a sink-cell pair is
+2.3). A cell can give at most its excess e = (ρ − ρ_res) ΔV (Eq. 13), which
+leaves it at its threshold; for a polytropic gas ρ_res is ρ*
+(``_density_threshold``). The gas must be bound to the sink and move toward
+it, except in the cell that contains the sink. Each check is a smooth step,
+and the weight of a sink-cell pair is
 
     g = A K [1 − (1 − b n)(1 − h)],
 
@@ -43,7 +42,6 @@ import jax.numpy as jnp
 # astronomix constants
 from astronomix.option_classes.simulation_config import (
     IDEAL_GAS,
-    POLYTROPIC,
     STATE_TYPE,
 )
 
@@ -64,10 +62,7 @@ from astronomix._modules._sink_particles._sink_particle_formation import (
     _slot_neighbourhood,
     _step_over_activation_time,
 )
-from astronomix._modules._sink_particles._sink_particle_helpers import (
-    _polytropic_resolved_density,
-    _take_in_mass,
-)
+from astronomix._modules._sink_particles._sink_particle_helpers import _take_in_mass
 from astronomix._modules._sink_particles._sink_particle_smoothing import (
     _fraction_at_rate,
     _point_mass_potential,
@@ -79,36 +74,6 @@ from astronomix._modules._sink_particles._sink_particle_smoothing import (
 #: toward a sink. FLASH accepts gas up to this tolerance, since gas moving with
 #: the sink has v_r = 0 only up to rounding.
 RADIAL_VELOCITY_TOLERANCE = 1e-5
-
-
-def _accreted_cell_density(
-    density_threshold: jax.Array,
-    config: SimulationConfig,
-    params: SimulationParams,
-) -> jax.Array:
-    """
-    The density a cell is left at when its whole excess is taken.
-
-    For an ideal or isothermal gas c_s² does not change with the accretion,
-    so this is the threshold. For a polytropic gas c_s² drops with the
-    density, and the threshold with it, so a cell left at the threshold of
-    its density before accretion would still be above its threshold; it is
-    left at ρ* instead, the density at which it is at its own threshold.
-
-    Args:
-        density_threshold: The density threshold of the cells.
-        config: The simulation configuration.
-        params: The simulation parameters.
-
-    Returns:
-        The density, with the shape of ``density_threshold``.
-    """
-    if config.equation_of_state == POLYTROPIC:
-        return jnp.full_like(
-            density_threshold,
-            _polytropic_resolved_density(config, params),
-        )
-    return density_threshold
 
 
 def _pair_weights(
@@ -359,13 +324,7 @@ def _accrete_gas(
         params,
     )
 
-    excess = (
-        jnp.maximum(
-            0.0,
-            cells.density - _accreted_cell_density(cells.density_threshold, config, params),
-        )
-        * cell_volume
-    )
+    excess = jnp.maximum(0.0, cells.density - cells.density_threshold) * cell_volume
     accreted_mass = (
         _taken_fraction(weight, cell_indices, grid_shape)
         * excess

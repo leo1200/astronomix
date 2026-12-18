@@ -27,12 +27,18 @@ is x_c(s), are
              that activated before s in its home cell, with c_s' the claim
              of s' on its home cell,
 
-each exactly 0 where its hard check fails, with f_s the product of the other
-factors, the seed's own weight, and S(a) = 3a² − 2a³ the smooth step of an
-activation, flat at 0 and 1. The potential φ is that of the gas, of the seeds
-and of any external field. All activations are updated together, with those
-of the previous step in f_prox, so seeds that pass in the same step do not
-hold each other back.
+with f_s the product of the other factors, the seed's own weight, and
+S(a) = 3a² − 2a³ the smooth step of an activation, flat at 0 and 1. The
+potential φ is that of the gas, of the seeds and of any external field. All
+activations are updated together, with those of the previous step in f_prox,
+so seeds that pass in the same step do not hold each other back.
+
+Exactly at its threshold, each check gives the answer of the hard check. The
+density, Jeans and bound-state checks are strict (>): f_ρ, f_J and f_b are 0 up
+to the threshold and rise to 1 over ω beyond it. Gas at rest passes the
+converging-flow check, and the deepest cell the potential-minimum check:
+f_conv and f_φ are 1 there and fall to 0 over ω on the failing side, so a cell
+that just fails one of these two hard checks still gets a partial factor.
 
 The weights of the inactive seeds are computed only where they can be above
 0. f_ρ, f_conv, f_prox and f_home need no control volume, and f_φ is also
@@ -135,7 +141,7 @@ class CellQuantities(NamedTuple):
     #: The squared sound speed c_s².
     sound_speed_squared: FIELD_TYPE
 
-    #: The density threshold ρ_res of Eq. 32.
+    #: The density threshold ρ_res of Eq. 32, ρ* for a polytropic gas.
     density_threshold: FIELD_TYPE
 
     #: The potential of the gas, of the seeds (their masses spread with the
