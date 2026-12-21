@@ -13,7 +13,8 @@ is everything needed to resume a run bit-reproducibly.
 
 Implementation notes
 --------------------
-We use Orbax's **synchronous** ``StandardCheckpointer`` and lay out one
+We use Orbax's **synchronous** ``Checkpointer`` with a
+``StandardCheckpointHandler`` and lay out one
 numbered sub-directory per step (``<root>/<step>``). Synchronous saving is a
 deliberate choice: the asynchronous path coordinates step-directory creation
 through a background signalling barrier that deadlocks in a single-process,
@@ -51,10 +52,11 @@ from astronomix.data_classes.simulation_state_struct import SinkParticles
 # restart path). The import is guarded so that ``import astronomix`` keeps
 # working when orbax-checkpoint is either absent OR installed at a version that
 # is incompatible with the installed JAX. The latter is a real failure mode: an
-# older orbax evaluates ``jax.experimental.layout.DeviceLocalLayout`` at import
-# time, which JAX 0.10 removed, raising ``AttributeError`` from inside orbax. We
-# therefore catch any import-time error here, not just ModuleNotFoundError, and
-# defer the requirement to the point where the feature is actually used.
+# orbax older than 0.11.18 evaluates ``jax.experimental.layout.DeviceLocalLayout``
+# at import time, a name that JAX 0.7 renamed, raising ``AttributeError`` from
+# inside orbax. We therefore catch any import-time error here, not just
+# ModuleNotFoundError, and defer the requirement to the point where the feature
+# is actually used.
 try:
     import orbax.checkpoint as ocp
 except Exception:  # pragma: no cover - exercised only when orbax can't import
@@ -67,9 +69,10 @@ def _require_orbax():
         raise ModuleNotFoundError(
             "orbax-checkpoint is required for TO_DISK snapshotting and restart, "
             "but it could not be imported — it is either not installed or its "
-            "version is incompatible with the installed JAX (e.g. an older "
-            "orbax under JAX >= 0.10). Install/upgrade it, e.g. "
-            "`pip install -U orbax-checkpoint`."
+            "version is incompatible with the installed JAX (e.g. an orbax "
+            "older than 0.11.18 under JAX >= 0.7). Install the version "
+            "astronomix requires: "
+            "`pip install \"orbax-checkpoint==0.12.13\"`."
         )
 
 
@@ -249,13 +252,8 @@ def load_loop_checkpoint(
     path = Path(directory).resolve() / str(step)
     checkpointer = ocp.Checkpointer(ocp.StandardCheckpointHandler())
     try:
-        # The tree of per-array metadata: across Orbax versions ``metadata()``
-        # returns either the tree-metadata directly (``.tree``) or a step
-        # wrapper (``.item_metadata.tree``).
-        metadata = checkpointer.metadata(path)
-        tree_metadata = (
-            metadata.tree if hasattr(metadata, "tree") else metadata.item_metadata.tree
-        )
+        # The tree of per-array metadata, inside the step metadata.
+        tree_metadata = checkpointer.metadata(path).item_metadata.tree
         target = _abstract_pytree(tree_metadata, sharding)
         tree = checkpointer.restore(path, target)
     finally:

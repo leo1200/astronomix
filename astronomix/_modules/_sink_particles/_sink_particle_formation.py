@@ -92,7 +92,8 @@ from astronomix.variable_registry.registered_variables import RegisteredVariable
 # astronomix functions
 from astronomix._fluid_equations._eigen_mhd_baro import zero_safe_sqrt
 from astronomix._fluid_equations._equations_mhd import _b_squared3D
-from astronomix._geometry.boundaries import _axis_slice, _periodic_boundaries
+from astronomix._geometry._ghost_cells import write_along_axis
+from astronomix._geometry.boundaries import _periodic_boundaries
 from astronomix._modules._gravity._gravity import _compute_total_potential
 from astronomix._modules._sink_particles._sink_particle_dynamics import (
     _sink_density,
@@ -885,14 +886,11 @@ def _fill_potential_ghost_cells(
                 axis=axis,
             )
         else:
-            left_ghost_cells = _axis_slice(axis, 0, num_ghost_cells, num_axes)
-            right_ghost_cells = _axis_slice(axis, -num_ghost_cells, None, num_axes)
-            gravitational_potential = (
-                gravitational_potential.at[left_ghost_cells]
-                .set(jnp.inf)
-                .at[right_ghost_cells]
-                .set(jnp.inf)
-            )
+            num_cells = gravitational_potential.shape[axis]
+            for start, stop in ((0, num_ghost_cells), (num_cells - num_ghost_cells, num_cells)):
+                gravitational_potential = write_along_axis(
+                    gravitational_potential, axis, start, stop, jnp.inf
+                )
     return gravitational_potential
 
 

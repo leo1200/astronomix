@@ -806,6 +806,23 @@ def _initial_driving_state(config, dtype):
     return init_turbulence_driving(config.turbulence_driving_config, dtype)
 
 
+def _call_snapshot_callable(
+    snapshot_callable,
+    time,
+    primitive_state,
+    sink_particles,
+    config: SimulationConfig,
+    registered_variables: RegisteredVariables,
+):
+    """Invoke the user callable of ``activate_snapshot_callback`` on the padded
+    state; with sink particles on, the sinks are passed as the keyword argument
+    ``sink_particles``."""
+    if config.sink_particle_config.sink_particles:
+        snapshot_callable(time, primitive_state, registered_variables, sink_particles=sink_particles)
+    else:
+        snapshot_callable(time, primitive_state, registered_variables)
+
+
 def _integrate_core(
     config: SimulationConfig,
     params: SimulationParams,
@@ -1235,19 +1252,15 @@ def _integrate_core(
         NOTE: to pass data to the host, the callable must use
         ``jax.debug.callback`` internally, and should only pass the slice /
         summary statistics actually needed to avoid moving large arrays.
-        With sink particles on, the sinks are also passed, as the keyword
-        argument ``sink_particles``.
         """
-        primitive_state = state.primitive_state
-        if config.sink_particle_config.sink_particles:
-            snapshot_callable(
-                time,
-                primitive_state,
-                registered_variables,
-                sink_particles=state.sink_particles,
-            )
-        else:
-            snapshot_callable(time, primitive_state, registered_variables)
+        _call_snapshot_callable(
+            snapshot_callable,
+            time,
+            state.primitive_state,
+            state.sink_particles,
+            config,
+            registered_variables,
+        )
         return store
 
     def _should_record_callback(time, idx):
@@ -1614,11 +1627,14 @@ def _time_integration_to_disk(
         # As at the entry of a segment (_run_segment).
         primitive_state = _seed_internal_energy(primitive_state, frame_params, registered_variables)
         padded = _prepare_padded_state(primitive_state, config, frame_params, registered_variables)
-        # As in the ON_DEVICE loop, the sinks are passed when they are on.
-        if config.sink_particle_config.sink_particles:
-            snapshot_callable(time, padded, registered_variables, sink_particles=sink_particles)
-        else:
-            snapshot_callable(time, padded, registered_variables)
+        _call_snapshot_callable(
+            snapshot_callable,
+            time,
+            padded,
+            sink_particles,
+            config,
+            registered_variables,
+        )
 
     frame_jit = jax.jit(_frame)
 
