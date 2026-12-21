@@ -13,6 +13,9 @@ from typing import NamedTuple
 # jax
 import jax.numpy as jnp
 
+# astronomix containers
+from astronomix.data_classes.simulation_state_struct import SinkParticles
+
 
 class SnapshotData(NamedTuple):
     """Return format for the time integration, when snapshots are requested."""
@@ -63,6 +66,12 @@ class SnapshotData(NamedTuple):
 
     #: The temperature PDF (dV/dlogT) at the times the snapshots were taken.
     temperature_pdf: jnp.ndarray = None
+
+    #: The sink particles at the times the snapshots were taken (when sink
+    #: particles are on): every field of ``SinkParticles`` with a leading
+    #: snapshot axis, e.g. mass of shape (num_snapshots, max_num_sinks) and
+    #: position of shape (num_snapshots, max_num_sinks, 3).
+    sink_particles: SinkParticles = None
 
     #: The runtime of the simulation loop.
     runtime: float = 0.0

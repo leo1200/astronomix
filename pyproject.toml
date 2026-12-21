@@ -17,11 +17,14 @@ astropy = ">=6.0.0"
 numpy = ">=1.0.0"
 equinox = ">=0.10.10"
 beartype = ">=0.19.0"
-# Pinned to the 0.11.0–0.11.10 line: it is the Orbax range whose multi-device
-# (sharded) save/restore round-trips correctly against the project's JAX 0.6.2.
-# Newer Orbax (>=0.11.20) either corrupts sharded restores or calls
-# jax.sharding.set_mesh as a context manager, which JAX 0.6.2 does not support.
-orbax-checkpoint = ">=0.11.0,<0.11.11"
+# Temporary pin, until the Orbax version is settled on main.
+# Orbax 0.12.13 is the version checked with the JAX above: saves and restores
+# on several devices round-trip exactly
+# (pytests/sink_particles/test_sink_multi_device.py,
+# pytests/hydrodynamics/test_to_disk_snapshots.py). The pin is exact because no
+# other release is checked. Orbax before 0.11.18 cannot be imported with
+# JAX >= 0.7, which renamed jax.experimental.layout.DeviceLocalLayout to Layout.
+orbax-checkpoint = "==0.12.13"
 
 [build-system]
 requires = ["poetry-core"]
