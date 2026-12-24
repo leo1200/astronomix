@@ -60,7 +60,8 @@ def _mhd_flux_x(
         config: The simulation configuration.
         registered_variables: The registered variables.
         internal_energy_density: The separately advected dual-energy ``g``, or
-            None; when given, the pressure recovery is dual-energy switched.
+            None; when given, the pressure recovery is dual-energy switched and
+            the energy flux carries the conserved total energy.
 
     Returns:
         The MHD flux vector in the x-direction.
@@ -92,13 +93,20 @@ def _mhd_flux_x(
     v_squared = v_x**2 + v_y**2 + v_z**2
     total_pressure = p_gas + 0.5 * b_squared
     v_dot_B = v_x * B_x + v_y * B_y + v_z * B_z
-    E = total_energy_from_primitives_mhd(
-        rho,
-        v_squared,
-        p_gas,
-        b_squared,
-        gamma,
-    )
+    if internal_energy_density is None:
+        E = total_energy_from_primitives_mhd(
+            rho,
+            v_squared,
+            p_gas,
+            b_squared,
+            gamma,
+        )
+    else:
+        # The dual-energy switch replaces the pressure only. The flux still
+        # carries the evolved total energy, the one that the flux splitting
+        # and the eigenvectors use; an energy rebuilt from the switched
+        # pressure would differ from it.
+        E = conserved_state[registered_variables.energy_index]
 
     # Assemble the MHD flux vector.
     flux = jnp.zeros_like(primitive_state)

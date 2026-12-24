@@ -2913,7 +2913,13 @@ def _weno_flux_mhd_pallas_local(
         zero = jnp.zeros_like(conserved_state)
         return positivity_preserving_interface_flux(
             conserved_state,
-            mhd_physical_flux(conserved_state, params.gamma, registered_variables, axis),
+            mhd_physical_flux(
+                conserved_state,
+                params.gamma,
+                registered_variables,
+                axis,
+                internal_energy_density=internal_energy_density[0] if has_g else None,
+            ),
             flux[2 * nvars], flux[:nvars], flux[nvars:2 * nvars], zero, zero,
             params, config, registered_variables, axis=axis, inflow_reference=inflow_reference,
         )
@@ -3616,6 +3622,7 @@ def _mhd_split_recombination(
     config: SimulationConfig,
     registered_variables: RegisteredVariables,
     axis: int,
+    internal_energy_density=None,
     inflow_reference=None,
 ):
     """
@@ -3633,6 +3640,8 @@ def _mhd_split_recombination(
         config: The simulation configuration.
         registered_variables: The registered variables.
         axis: The flux axis.
+        internal_energy_density: The dual-energy ``g`` with the state's spatial
+            shape, for the pressure of the cell flux, or None.
         inflow_reference: The ``(B, sum S)`` pair for the joint inflow
             limiting, or None for the paired scalings.
 
@@ -3643,7 +3652,13 @@ def _mhd_split_recombination(
     zero = jnp.zeros_like(conserved_state)
     return positivity_preserving_interface_flux(
         conserved_state,
-        mhd_physical_flux(conserved_state, params.gamma, registered_variables, axis),
+        mhd_physical_flux(
+            conserved_state,
+            params.gamma,
+            registered_variables,
+            axis,
+            internal_energy_density=internal_energy_density,
+        ),
         split_fluxes[2 * num_vars],
         split_fluxes[:num_vars],
         split_fluxes[num_vars:2 * num_vars],
@@ -3744,7 +3759,7 @@ def _weno_flux_mhd_pallas_vjp(
         # native-tangent gradient.
         reference = tuple(inflow_reference) if inflow_reference is not None else ()
 
-        def recombination(state, split, *reference_inputs):
+        def recombination(state, split, internal_energy, *reference_inputs):
             return _mhd_split_recombination(
                 state,
                 split,
@@ -3752,14 +3767,24 @@ def _weno_flux_mhd_pallas_vjp(
                 config,
                 registered_variables,
                 axis,
+                internal_energy_density=internal_energy,
                 inflow_reference=tuple(reference_inputs) if reference_inputs else None,
             )
 
-        _, recombination_vjp = jax.vjp(recombination, conserved_state, split_fluxes, *reference)
-        state_bar, window_cotangent, *reference_cotangents = recombination_vjp(flux_cotangent)
+        _, recombination_vjp = jax.vjp(
+            recombination,
+            conserved_state,
+            split_fluxes,
+            internal_energy_density,
+            *reference,
+        )
+        state_bar, window_cotangent, recombination_energy_bar, *reference_cotangents = recombination_vjp(
+            flux_cotangent
+        )
         reference_cotangents = tuple(reference_cotangents)
     else:
         state_bar = None
+        recombination_energy_bar = None
         window_cotangent = flux_cotangent
 
     halo = [0, 0, 0]
@@ -3804,7 +3829,10 @@ def _weno_flux_mhd_pallas_vjp(
         )
     state_bar = window_state_bar if state_bar is None else state_bar + window_state_bar
     if has_g:
-        return state_bar, energy_bar[0]
+        energy_bar = energy_bar[0]
+        if recombination_energy_bar is not None:
+            energy_bar = energy_bar + recombination_energy_bar
+        return state_bar, energy_bar
     if inflow_reference is not None:
         return (state_bar,) + reference_cotangents
     return state_bar

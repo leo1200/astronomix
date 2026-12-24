@@ -75,6 +75,10 @@ from astronomix.option_classes.simulation_params import SimulationParams
 from astronomix.variable_registry.registered_variables import RegisteredVariables
 
 # astronomix functions
+from astronomix._fluid_equations._dual_energy_switch import (
+    DUAL_ENERGY_ETA,
+    dual_energy_internal_energy,
+)
 from astronomix._fluid_equations._equation_of_state import is_barotropic
 from astronomix._stencil_operations._stencil_operations import _shift
 
@@ -425,19 +429,22 @@ def mhd_physical_flux(
     gamma,
     registered_variables: RegisteredVariables,
     axis: int,
+    internal_energy_density=None,
 ):
     """
     Ideal-MHD flux along spatial ``axis`` in the registered variable layout.
 
-    No floors are applied, like the cell fluxes of the Pallas MHD kernel
-    without dual energy (with dual energy that kernel uses the switched
-    pressure, which this function does not).
+    No floors are applied, like the cell fluxes of the Pallas MHD kernel. With
+    dual energy the pressure is the switched one and the energy flux carries
+    the total energy of the state, also as in that kernel.
 
     Args:
         conserved_state: The conserved state (variables first).
         gamma: The adiabatic index.
         registered_variables: The registered variables.
         axis: The spatial axis of the flux.
+        internal_energy_density: The dual-energy ``g`` with the spatial shape
+            of the state, or None for the plain total-energy pressure.
 
     Returns:
         The physical flux, an array shaped like the state.
@@ -452,9 +459,16 @@ def mhd_physical_flux(
         momentum_component * velocity_component
         for momentum_component, velocity_component in zip(momentum, velocity)
     )
-    total_pressure = (gamma - 1.0) * (
-        energy - kinetic_energy - magnetic_pressure
-    ) + magnetic_pressure
+    if internal_energy_density is None:
+        gas_pressure = (gamma - 1.0) * (energy - kinetic_energy - magnetic_pressure)
+    else:
+        gas_pressure = (gamma - 1.0) * dual_energy_internal_energy(
+            energy - kinetic_energy - magnetic_pressure,
+            energy,
+            internal_energy_density,
+            DUAL_ENERGY_ETA,
+        )
+    total_pressure = gas_pressure + magnetic_pressure
     velocity_dot_field = sum(
         velocity_component * field_component
         for velocity_component, field_component in zip(velocity, field)
