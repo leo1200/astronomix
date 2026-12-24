@@ -264,6 +264,14 @@ def _weno_flux_x_native(
                 config,
                 registered_variables,
                 1,
+                # The dual-energy switch replaces the pressure only. The flux
+                # still carries the evolved total energy, the one that the
+                # flux splitting and the eigenvectors use.
+                total_energy=(
+                    None
+                    if internal_energy_density is None
+                    else conserved_state[registered_variables.energy_index]
+                ),
             )
     else:
         if config.mhd:

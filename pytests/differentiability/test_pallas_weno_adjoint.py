@@ -11,9 +11,9 @@ tangent. What is checked, in Pallas interpret mode on the CPU (float64):
   positivity-preserving recombination, on every axis;
 * with dual energy, in a state where the switch takes the advected ``g`` in a
   third of the cells, the VJP (state and ``g`` cotangents) is the transpose of
-  the Pallas forward: a dot test against its central finite difference (the
-  native flux takes a slightly different value in those cells, so it is not the
-  reference there);
+  the Pallas forward: a dot test against its central finite difference
+  (``pytests/modules/test_dual_energy_native_and_pallas.py`` compares it with
+  the native gradient);
 * the gradient of a few positivity-preserving, dual-energy
   steps through ``time_integration`` with the Pallas adjoint is the one through
   the native tangent.

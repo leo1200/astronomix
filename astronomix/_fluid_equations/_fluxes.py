@@ -39,6 +39,7 @@ def _euler_flux(
     config: SimulationConfig,
     registered_variables: RegisteredVariables,
     flux_direction_index: int,
+    total_energy=None,
 ) -> STATE_TYPE:
     """Compute the Euler fluxes for the given primitive states.
 
@@ -48,6 +49,9 @@ def _euler_flux(
         config: The simulation configuration.
         registered_variables: The registered variables.
         flux_direction_index: The index of the velocity component in the flux direction of interest.
+        total_energy: The conserved total energy density that the energy flux
+            carries, or None to compute it from the primitive state. The two
+            differ where the pressure is the dual-energy switched one.
 
     Returns:
         The Euler fluxes for the given primitive states.
@@ -60,10 +64,14 @@ def _euler_flux(
     # new array rather than mutating ``primitive_state`` in place.
     flux_vector = primitive_state
 
-    # Compute the total energy that enters the energy flux.
-    utotal = get_absolute_velocity(primitive_state, config, registered_variables)
+    # Compute the total energy that enters the energy flux, unless the caller
+    # passes the evolved one.
+    if total_energy is None:
+        utotal = get_absolute_velocity(primitive_state, config, registered_variables)
 
-    E = total_energy_from_primitives(rho, utotal, p, gamma)
+        E = total_energy_from_primitives(rho, utotal, p, gamma)
+    else:
+        E = total_energy
 
     # Add the total energy onto the pressure slot of the flux vector (the
     # pressure index doubles as the energy slot in the conserved layout).

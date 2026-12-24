@@ -764,7 +764,9 @@ natively — no fallback to the native backend:
   ``p = (γ−1)·where(reliable, e_E, g)`` — applied in the physical
   flux, the per-cell floors, and the interface eigenstructure.
   ``eta`` and the ``1e-30`` floor are typed scalars (x64/Triton dtype
-  hygiene, §4.4).
+  hygiene, §4.4). Only the pressure is switched: the energy flux
+  ``(E + p) v`` carries the evolved ``E``, in the native flux as in the
+  kernels.
 - The dispatcher (``_weno_flux_axis_dispatch``) wraps the dual path in
   ``diffable_pallas_call_n`` with primals ``(state, params, g)``, so
   both AD modes work and ``grad`` w.r.t. ``g`` is non-zero.
