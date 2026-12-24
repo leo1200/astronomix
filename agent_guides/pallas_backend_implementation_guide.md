@@ -767,6 +767,9 @@ natively — no fallback to the native backend:
   hygiene, §4.4). Only the pressure is switched: the energy flux
   ``(E + p) v`` carries the evolved ``E``, in the native flux as in the
   kernels.
+- The positivity-preserving recombination of MHD takes the physical flux of
+  the cells once more, outside the kernel (``mhd_physical_flux``); it gets
+  ``g`` as well, so its pressure is the one inside the kernel.
 - The dispatcher (``_weno_flux_axis_dispatch``) wraps the dual path in
   ``diffable_pallas_call_n`` with primals ``(state, params, g)``, so
   both AD modes work and ``grad`` w.r.t. ``g`` is non-zero.

@@ -5,7 +5,7 @@ Where the internal energy recovered from the total energy, ``e_E = E - KE (- ME)
 total energy, both backends take the pressure from the separately advected ``g``. The energy flux ``(E + p) v`` still
 carries the evolved ``E``. A comparison of the backends sees this only if the switch is active and ``g`` differs from
 ``e_E``, so in every state here a part of the gas is cold and supersonic and has ``g = 2 e_E``. What is checked, in
-float64, for hydrodynamics (with and without the positivity preservation) and ideal MHD (without):
+float64, for hydrodynamics and ideal MHD, with and without the positivity preservation:
 
 * the interface fluxes along every axis;
 * the reverse-mode gradient with respect to the state and to ``g``: the native flux against the Pallas adjoint kernels;
@@ -72,6 +72,7 @@ SCHEMES = [
     pytest.param(3, False, False, id="hydro_3d", marks=pytest.mark.slow),
     pytest.param(3, False, True, id="hydro_3d_positivity", marks=pytest.mark.slow),
     pytest.param(3, True, False, id="mhd_3d", marks=pytest.mark.slow),
+    pytest.param(3, True, True, id="mhd_3d_positivity", marks=pytest.mark.slow),
 ]
 
 
