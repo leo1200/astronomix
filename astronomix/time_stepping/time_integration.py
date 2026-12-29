@@ -869,12 +869,18 @@ def _integrate_core(
         if config.use_specific_snapshot_timepoints and (
             config.return_snapshots or config.activate_snapshot_callback
         ):
-            dt = jnp.minimum(
-                dt, params.snapshot_timepoints[snapshot_index] - time
-            )
+            # JAX clamps an out-of-bounds gather to the last time. Once the
+            # schedule is exhausted that would repeatedly select a zero step.
+            times = params.snapshot_timepoints
+            if times.size:
+                dt = jnp.where(
+                    snapshot_index < times.size,
+                    jnp.minimum(dt, times[snapshot_index] - time),
+                    dt,
+                )
 
         # make sure we exactly hit the end time
-        if config.exact_end_time and not config.use_specific_snapshot_timepoints:
+        if config.exact_end_time:
             dt = jnp.minimum(dt, params.t_end - time)
 
         # The velocity dispersion for the automatic amplitude adjustment of
@@ -1013,7 +1019,10 @@ def _integrate_core(
     def _should_record_snapshot(time, idx):
         """Whether snapshot ``idx`` is due at the start of a step at ``time``."""
         if config.use_specific_snapshot_timepoints:
-            return times_close(time, params.snapshot_timepoints[idx])
+            times = params.snapshot_timepoints
+            if not times.size:
+                return False
+            return (idx < times.size) & times_close(time, times[idx])
         return time >= params.t_start + idx * (
             params.t_end - params.t_start
         ) / config.num_snapshots
@@ -1029,11 +1038,6 @@ def _integrate_core(
         primitive_state = state.primitive_state
         snapshot_callable(time, primitive_state, registered_variables)
         return store
-
-    def _should_record_callback(time, idx):
-        return time >= params.t_start + idx * (
-            params.t_end - params.t_start
-        ) / config.num_snapshots
 
     # -------------------------------------------------------------
     # ================ ↑ step / record closures ↑ =================
@@ -1060,7 +1064,7 @@ def _integrate_core(
         snapshot_spec = SnapshotSpec(
             store=snapshot_data,
             record=_record_callback,
-            should_record=_should_record_callback,
+            should_record=_should_record_snapshot,
             record_final=True,
         )
     else:
